@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { stageNumbers, numberedTitle, reconcileNumbers } from '../server/numbering.mjs';
+import { stageNumbers, numberedTitle, numberingChanges, reconcileNumbers } from '../server/numbering.mjs';
 const graph = (ids, pairs) => ({ nodes: ids.map(([id, number]) => ({id,number,createdTime:number.padStart(12,'0')})), edges:pairs.map(([source,target])=>({source,target})) });
 test('旧项目标记不再豁免，分支与合流使用当前编号规则',()=>{
  const g=graph([['a','1'],['b','2'],['c','3'],['d','4']],[['a','b'],['a','c'],['b','d'],['c','d']]);
@@ -35,8 +35,8 @@ test('多起点推进、主线嵌套分叉与合流，跨主线来源进入统�
    ['a33','a5'],['a4','a5'],['b','b2'],['a5','m'],['b2','m'],['m','m2'],['m2','mf1'],['m2','mf2'],
    ['mf1','m3'],['mf2','m3'],['m3','m4'],['c','m4'],
  ]);
- const expected = {a:'A1',b:'B1',c:'C1',a2:'A2',a3:'A1·1',a4:'A2·1',a31:'A1.1·1',a32:'A1.2·1',a33:'A1·2',a5:'A3',
-   b2:'B2',m:'M1',m2:'M2',mf1:'M1·1',mf2:'M2·1',m3:'M3',m4:'M4'};
+ const expected = {a:'A-1',b:'B-1',c:'C-1',a2:'A-2',a3:'A-1·1',a4:'A-2·1',a31:'A-1.1·1',a32:'A-1.2·1',a33:'A-1·2',a5:'A-3',
+   b2:'B-2',m:'M-1',m2:'M-2',mf1:'M-1·1',mf2:'M-2·1',m3:'M-3',m4:'M-4'};
  assert.deepEqual(Object.fromEntries(stageNumbers(g)),expected);
  g.nodes.reverse(); g.edges.reverse();
  assert.deepEqual(Object.fromEntries(stageNumbers(g)),expected);
@@ -44,14 +44,23 @@ test('多起点推进、主线嵌套分叉与合流，跨主线来源进入统�
 test('起点按时间与 ID 排序，跳过 M 并在 Z 后分配 AA、AB', () => {
  const g=graph(Array.from({length:28}, (_,i)=>[String(i).padStart(2,'0'),'1']).reverse(),[]);
  const values=[...stageNumbers(g).values()];
- assert.deepEqual(values.slice(11,14), ['L1','N1','O1']);
- assert.deepEqual(values.slice(24,28), ['Z1','AA1','AB1','AC1']);
+ assert.deepEqual(values.slice(11,14), ['L-1','N-1','O-1']);
+ assert.deepEqual(values.slice(24,28), ['Z-1','AA-1','AB-1','AC-1']);
 });
-test('连贯的 N2 前缀可替换，编号公式保留字母和分支点', () => {
- for (const code of ['A1','A1·1','AA2.1·3','M1']) {
-   const title = code + '. 实验';
-   assert.equal(title.replace(/ .*/, '').replace(/[.]$/, ''),code);
-   assert.equal(numberedTitle([{text:{content:title}}], 'B2').map(part=>part.text.content).join(''),'B2. 实验');
+test('FlowUs 编号公式保留字母、连字符和分支点', () => {
+ for (const code of ['A-1','A-1·1','A-2.1·1','AA-2.1·3','M-1']) {
+   assert.equal((code + '. 实验').replace(/ .*/, '').replace(/[.]$/, ''),code);
+ }
+});
+test('两代 N2 前缀均完整剥离，普通英文标题保留', () => {
+ for (const [old, body] of [
+   ['A1 Train policy','Train policy'],['A1·1. Verify','Verify'],['M1 Integration','Integration'],
+   ['A-1 Training','Training'],['A-1·1. Verify','Verify'],['AA-2.1·3. Eval','Eval'],
+   ['M-1. Merge','Merge'],['M-1·1. Check','Check'],
+   ['Attention Ablation','Attention Ablation'],['B2W Transfer','B2W Transfer'],['Model2 Evaluation','Model2 Evaluation'],
+ ]) {
+   assert.equal(numberedTitle([{text:{content:old}}], 'B-2').map(part=>part.text.content).join(''),'B-2. '+body);
+   assert.deepEqual(numberingChanges({nodes:[{id:'x',title:old}]}, new Map([['x','B-2']])).map(item=>item.newTitle),['B-2. '+body]);
  }
 });
 test('四条子分支合流回到共同分支，后续分叉沿用下一组编号',()=>{

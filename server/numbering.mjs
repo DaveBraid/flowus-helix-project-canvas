@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { ServiceError, plain, alive } from './flowus.mjs';
 
-const prefix = /^(?:[A-Z]+\d+(?:\.\d+)*(?:·\d+)?\.\s+|\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+|[a-zA-Z])?\.?\s+)/;
+// 只识别标题首部完整编号，兼容旧字母前缀和省略终止点的标题。
+const prefix = /^(?:[A-Z]+-?\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+)?\.?\s+|\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+|[a-zA-Z])?\.?\s+)/;
 
 /** 合流回到各来源共有的最深分支，按路径段比较，避免把 2.1 和 2.10 当成同一分支。 */
 function commonBranch(branches) {
@@ -74,7 +75,8 @@ export function stageNumbers({ nodes, edges, missingRelations }) {
     const stage = (stages.get(scope) || 0) + 1;
     stages.set(scope, stage);
     paths.set(id, branch);
-    numbers.set(id, track + (branch ? branch + '·' + stage : String(stage)));
+    const body = branch ? branch + '·' + stage : String(stage);
+    numbers.set(id, track ? track + '-' + body : body);
 
     // 流入合流节点的边不占分支号。同一分支先合流再分叉时，子分支号接着分配。
     const children = outgoing.get(id).filter(target => incoming.get(target).length === 1);

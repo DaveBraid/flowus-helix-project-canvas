@@ -157,14 +157,14 @@ test('新增第二个起点先确认旧标题，再原生复制并跳过空引�
   const payload = { ...input, sourceIds:[] };
   const preview = await previewBefore(() => f.projects.createExperiment('test', payload), f.calls);
   assert.equal(preview.changes.length, 3);
-  assert.deepEqual(preview.changes[0], {id:a, oldNumber:'1', oldTitle:'1. 实验', newNumber:'A1', newTitle:'A1. 实验'});
+  assert.deepEqual(preview.changes[0], {id:a, oldNumber:'1', oldTitle:'1. 实验', newNumber:'A-1', newTitle:'A-1. 实验'});
   const result = await f.projects.createExperiment('test', { ...payload, approval:preview.token });
   assert.equal(result.nodeId, createdId);
   assert.equal(result.needsReconcile, undefined);
-  assert.equal(save(f.calls).body.properties.实验内容.title[0].plain_text, 'B1. 合并后的实验');
+  assert.equal(save(f.calls).body.properties.实验内容.title[0].plain_text, 'B-1. 合并后的实验');
   assert.equal(append(f.calls), undefined);
   assert.equal(f.bodies.get(createdId).length, f.template.length);
-  assert.deepEqual(f.graph.nodes.map(node => node.number), ['A1','A1·1','A2·1','B1']);
+  assert.deepEqual(f.graph.nodes.map(node => node.number), ['A-1','A-1·1','A-2·1','B-1']);
 });
 
 test('新编号的合流可在正常创建入口保存各来源和引述', async () => {
@@ -260,7 +260,7 @@ test('保存新实验时写入预计连续编号，不重复读取实验表结�
   const { projects, calls, graph } = fixture();
   graph.nodes.forEach((node,i)=>{node.createdTime=`2026-01-0${i+1}T00:00:00.000Z`;});
   await projects.createExperiment('test', { ...input, sourceIds: [b] });
-  assert.equal(save(calls).body.properties.实验内容.title[0].text.content,'A3. 合并后的实验');
+  assert.equal(save(calls).body.properties.实验内容.title[0].text.content,'A-3. 合并后的实验');
   assert(!calls.some(c=>c.path===`/databases/${dbId}`));
 });
 
@@ -317,7 +317,7 @@ test('全部取消来源需要先确认新起点改号，再只改关系和获�
   const f = fixture();
   const payload = { sourceIds:[], revision };
   const preview = await previewBefore(() => f.projects.updateExperiment('test', b, payload), f.calls);
-  assert.deepEqual(preview.changes.map(c => [c.oldNumber,c.newNumber]), [['A2','B1'],['B1','C1']]);
+  assert.deepEqual(preview.changes.map(c => [c.oldNumber,c.newNumber]), [['A-2','B-1'],['B-1','C-1']]);
   const result = await f.projects.updateExperiment('test', b, { ...payload, approval:preview.token });
   assert.equal(result.needsReconcile, undefined);
   assert.deepEqual(f.graph.nodes.find(node => node.id === b).sourceIds, []);
@@ -332,7 +332,7 @@ test('删除前一键为两个下游重选与清空来源，R1 确认后保留�
   const bindings = [{ id:b, revision, sourceIds:[] }, { id:c, revision, sourceIds:[b] }];
   const run = approval => f.projects.experiments.rebindBeforeDelete('test', a, { bindings, approval });
   const preview = await previewBefore(run, f.calls);
-  assert.deepEqual(preview.changes.map(c => c.newNumber), ['A1','B1','B2']);
+  assert.deepEqual(preview.changes.map(c => c.newNumber), ['A-1','B-1','B-2']);
   const result = await run(preview.token);
   assert.deepEqual(result, { applied:2 });
   assert.deepEqual(f.bodies, before);
@@ -382,7 +382,7 @@ test('HTTP 刷新迁入旧编号及删除重绑入口必须往返 R1 确认', as
   assert.equal(f.calls.filter(call=>call.method==='PATCH').length,0);
   [status, data] = await submit('/reconcile', {approval:data.numberingPreview.token});
   assert.equal(status,200); assert.equal(data.changed,3);
-  assert.deepEqual(data.graph.nodes.map(node=>node.number),['A1','A2','B1']);
+  assert.deepEqual(data.graph.nodes.map(node=>node.number),['A-1','A-2','B-1']);
   const bindings = [{id:b,revision,sourceIds:[]}];
   const api = '/experiments/' + a + '/rebind';
   const before = f.calls.filter(call=>call.method==='PATCH').length;

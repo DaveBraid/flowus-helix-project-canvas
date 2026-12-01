@@ -8,9 +8,14 @@ const numberCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'ba
 export function compareExperiments(a, b) {
   const left = String(a.number ?? '').trim(), right = String(b.number ?? '').trim();
   if (!left !== !right) return left ? -1 : 1;
-  const leftPrefix = /^[A-Z]+(?=\d)/.exec(left)?.[0];
-  const rightPrefix = /^[A-Z]+(?=\d)/.exec(right)?.[0];
-  if (leftPrefix && rightPrefix && leftPrefix.length !== rightPrefix.length) return leftPrefix.length - rightPrefix.length;
+  const leftPrefix = /^[A-Z]+(?=-?\d)/.exec(left)?.[0];
+  const rightPrefix = /^[A-Z]+(?=-?\d)/.exec(right)?.[0];
+  if (leftPrefix && rightPrefix) {
+    // 旧号和新号混排时按编号本身排序，连字符不参与比较。
+    const trackOrder = leftPrefix.length - rightPrefix.length;
+    if (trackOrder) return trackOrder;
+    return numberCollator.compare(left.replace('-', ''), right.replace('-', '')) || String(a.id).localeCompare(String(b.id));
+  }
   return numberCollator.compare(left, right) || String(a.id).localeCompare(String(b.id));
 }
 

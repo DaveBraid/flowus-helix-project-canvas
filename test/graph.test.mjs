@@ -74,9 +74,9 @@ test('自适应边界包含全部卡片及绕行线', async () => {
 });
 
 
-test('L1/V1 按最早起点分块，含孤立起点；合流与最长来源对齐', async () => {
+test('L-1/V1 按最早起点分块，含孤立起点；合流与最长来源对齐', async () => {
  const g=graph(['a','b','c','d','e','f','merge'],[['a','d'],['b','e'],['d','f'],['f','merge'],['e','merge']]);
- for(const [id,number,createdTime] of [['a','A1','1'],['b','C1','3'],['c','B1','0']]) Object.assign(g.nodes.find(n=>n.id===id), {number,createdTime});
+ for(const [id,number,createdTime] of [['a','A-1','1'],['b','C-1','3'],['c','B-1','0']]) Object.assign(g.nodes.find(n=>n.id===id), {number,createdTime});
  const p=await arrange(g);
  assert.equal(p.a.x,p.b.x);assert.equal(p.b.x,p.c.x);
  assert.ok(p.c.y+HEIGHT+48<Math.min(p.a.y,p.b.y));
@@ -102,4 +102,12 @@ test('刷新为新后续补坐标，已有节点只在显式自动排列时重�
  assert.deepEqual({a:positions.a,b:positions.b},known);
  assert.ok(Math.abs(positions.c.y-known.b.y)>=HEIGHT);
  assert.notDeepEqual((await arrange(g)).a,known.a);
+});
+
+
+test('连字符和旧号混排时保持自然顺序，两字母前缀排在 Z 后', async () => {
+ const {compareExperiments}=await import('../client/graph.mjs');
+ const codes=['AA-1','Z-1','A-10','A2','A-1','A-2.1·1','M-1'];
+ const nodes=codes.map((number,i)=>({id:String(i),number}));
+ assert.deepEqual(nodes.sort(compareExperiments).map(n=>n.number),['A-1','A2','A-2.1·1','A-10','M-1','Z-1','AA-1']);
 });
