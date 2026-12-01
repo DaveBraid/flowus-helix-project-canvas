@@ -169,6 +169,9 @@ test('页面外壳不等待 FlowUs，带哈希资源缓存，预热仍需要鉴�
  await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
  const base=`http://127.0.0.1:${server.address().port}`,issued=auth.issue(),cookie=auth.cookie(issued.token).split(';')[0];
  assert.equal((await fetch(base+'/Helix/test',{headers:{cookie}})).status,200);assert.equal(resolved,0);
+ assert.equal((await fetch(base+'/unknown')).status,404);
+ assert.equal((await fetch(base+'/unknown',{method:'POST'})).status,404);
+ assert.equal((await fetch(base+'/Helix/test',{method:'POST'})).status,405);
  const asset=await fetch(base+'/assets/index-abcdefgh.js');assert.match(asset.headers.get('cache-control'),/immutable/);
  const url=base+'/api/projects/test/prepare-create',headers={Origin:'http://localhost:3000','Content-Type':'application/json'};
  assert.equal((await fetch(url,{method:'POST',headers,body:'{}'})).status,401);
