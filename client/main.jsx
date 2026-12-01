@@ -6,9 +6,9 @@ import { Plus, GitBranch, Trash2, Palette, X, ZoomIn, ZoomOut, Scan, Network, Re
 import '@xyflow/react/dist/style.css';
 import './style.css';
 
-import { WIDTH, HEIGHT, lineageFocus, orderSavedPositions, edgeRoute, canvasBounds } from './graph.mjs';
+import { WIDTH, HEIGHT, displayPositions, lineageFocus, edgeRoute, canvasBounds } from './graph.mjs';
 import { arrange } from './graph.mjs';
-import ExperimentEditor from './ExperimentEditor.jsx';
+import ExperimentEditor, { NumberingReview } from './ExperimentEditor.jsx';
 import { readSnapshot, writeSnapshot, clearSnapshots } from './snapshot.mjs';
 import { readViewport, writeViewport, zoomLimit } from './viewport.mjs';
 
@@ -54,7 +54,7 @@ const edgeTypes = { helix: HelixEdge };
 async function request(path, options = {}) {
   const response = await fetch(path, { credentials: 'same-origin', ...options, headers: { ...options.body && { 'Content-Type': 'application/json' }, ...options.headers } });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw Object.assign(new Error(payload.message || payload.error || `请求失败（${response.status}）`), { status: response.status, retrySameRequest: payload.retrySameRequest });
+  if (!response.ok) throw Object.assign(new Error(payload.message || payload.error || `请求失败（${response.status}）`), { status: response.status, retrySameRequest: payload.retrySameRequest, numberingPreview: payload.numberingPreview });
   return payload;
 }
 
@@ -71,7 +71,7 @@ const ExperimentNode = memo(function ExperimentNode({ id, data, selected }) {
     <div className="node-meta"><span className="number" title={stageLabel}>{stageLabel}</span><Hint label="修改实验状态"><button type="button" className={`status nodrag nopan is-${tone}`} disabled={data.readOnly} aria-label={`修改 ${data.title} 的状态`} onClick={event => { event.stopPropagation(); data.onAction({ type: 'status', nodeId: id, anchor: event.currentTarget.getBoundingClientRect() }); }}><Icon size={12} aria-hidden="true"/><span>{data.status || '未设置状态'}</span></button></Hint></div>
     <a className="node-title nodrag nopan" href={data.url} target="_top" title="在 FlowUs 中打开">{title || '未命名实验'}</a>
     <div className="node-project">{data.projectTitle}</div>
-    <div className="node-relations">{data.incoming ? `来源 ${data.incoming}` : '起始阶段'}{data.outgoing > 0 ? `　后续 ${data.outgoing}` : ''}</div>
+    <div className="node-relations">{data.sourceIds?.length > data.incoming ? '来源未确认' : data.incoming ? `来源 ${data.incoming}` : '起始阶段'}{data.outgoing > 0 ? `　后续 ${data.outgoing}` : ''}</div>
     <div className="node-actions nodrag nopan" aria-label="实验操作">
       <Hint label="从此实验新增后续实验"><button type="button" disabled={data.readOnly} aria-label={`从 ${data.title} 新增实验`} onClick={event => { event.stopPropagation(); data.onAction({ type: 'create', sourceId: id }); }}><Plus size={13}/><span>新增</span></button></Hint>
       <Hint label="拖到其他实验连接；点击选择目标"><button type="button" disabled={data.readOnly} aria-label={`从 ${data.title} 连接已有实验`}
@@ -182,6 +182,7 @@ function Canvas({ session, slug, onExpired, colorScheme }) {
   const colorRef = useRef('#808080');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [editor, setEditor] = useState(null);
+  const [review, setReview] = useState(null);
   useEffect(() => {
     if (editor?.type === 'create') request(`/api/projects/${encodeURIComponent(slug)}/prepare-create`, { method: 'POST', headers: { 'X-CSRF-Token': session.csrfToken }, body: '{}' }).catch(() => {}); // 打开弹层时准备；失败仍由正式提交给出错误。
   }, [editor?.type, slug, session.csrfToken]);
@@ -248,7 +249,7 @@ function Canvas({ session, slug, onExpired, colorScheme }) {
   }, [save]);
 
   /** 拉取项目关系；输入是否主动刷新，输出图数据且保留未保存坐标。 */
-  const refresh = useCallback(async (manual = false, focusId = null, suppliedGraph = null) => {
+  const refresh = useCallback(async (manual = false, focusId = null, suppliedGraph = null, approval) => {
     if (loadingRef.current || savingRef.current) return;
     if (dirtyRef.current && !conflictRef.current) {
       if (manual) setNotice('布局尚未保存，保存完成后可刷新。');
@@ -266,10 +267,11 @@ function Canvas({ session, slug, onExpired, colorScheme }) {
         }
         layoutWarningRef.current = true; // 编号协调完成前禁写，失败保留当前图。
         try {
-          const reconciled = await request(`${endpoint}/reconcile`, { method: 'POST', headers: { 'X-CSRF-Token': session.csrfToken }, body: '{}' });
+          const reconciled = await request(`${endpoint}/reconcile`, { method: 'POST', headers: { 'X-CSRF-Token': session.csrfToken }, body: JSON.stringify({ approval }) });
           if (!reconciled.graph?.project || !Array.isArray(reconciled.graph.nodes) || !Array.isArray(reconciled.graph.edges)) throw new Error('编号协调未返回完整关系图');
           yield reconciled.graph;
         } catch (failure) {
+          if (failure.numberingPreview) setReview({ ...failure.numberingPreview, run: token => refresh(manual, focusId, null, token) });
           failure.reconcile = true;
           if ([401, 403].includes(failure.status) || graphRef.current) throw failure;
           const original = await request(`${endpoint}/graph?fresh=1`); // 编号不可协调时仍允许首次只读查看，不能据此改写原图。
@@ -283,14 +285,12 @@ function Canvas({ session, slug, onExpired, colorScheme }) {
       const oldPositions = Object.fromEntries(nodesRef.current.map(node => [node.id, node.position]));
       const saved = graph.layout?.nodes || {};
       const originalPositions = dirtyRef.current && !conflictRef.current ? oldPositions : saved;
-      const positions = orderSavedPositions(graph, originalPositions);
-      const missing = graph.nodes.filter(node => !positions[node.id]);
-      let generated = {};
-      if (missing.length) {
-        generated = await arrange(graph);
-
-      }
-      const next = graph.nodes.map(node => ({ id: node.id, type: 'experiment', position: missing.length ? generated[node.id] : positions[node.id], data: { ...node, projectTitle: graph.project.title, incoming: graph.edges.filter(e => e.target === node.id).length, outgoing: graph.edges.filter(e => e.source === node.id).length }, selected: new URLSearchParams(location.search).get('node') === node.id }));
+      const knownPositions = Object.fromEntries(graph.nodes.flatMap(({ id }) => {
+        const point = originalPositions[id] ?? oldPositions[id];
+        return point ? [[id, point]] : [];
+      }));
+      const placed = await displayPositions(graph, knownPositions);
+      const next = graph.nodes.map(node => ({ id: node.id, type: 'experiment', position: placed[node.id], data: { ...node, projectTitle: graph.project.title, incoming: graph.edges.filter(e => e.target === node.id).length, outgoing: graph.edges.filter(e => e.source === node.id).length }, selected: new URLSearchParams(location.search).get('node') === node.id }));
       const ids = new Set(graph.nodes.map(node => node.id));
       const nextEdges = graph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)).map(edge => ({ ...edge, type: 'helix' }));
       graphRef.current = graph;
@@ -362,7 +362,7 @@ function Canvas({ session, slug, onExpired, colorScheme }) {
   }
 
   /** 保存待处理布局后写回实验；输入操作及字段，输出确认后的刷新结果。 */
-  async function commitExperiment(type, payload) {
+  async function commitExperiment(type, payload, approval) {
     if (mutationRef.current) return;
     mutationRef.current = true;
     let submitted = false;
@@ -372,20 +372,29 @@ function Canvas({ session, slug, onExpired, colorScheme }) {
       const node = nodesRef.current.find(item => item.id === payload.nodeId);
       let result;
       submitted = true;
-      if (type === 'create') result = await request(`${endpoint}/experiments`, { method: 'POST', headers: { 'X-CSRF-Token': session.csrfToken }, body: JSON.stringify({ title: payload.title, sourceIds: payload.sourceIds, requestId: payload.requestId }) });
-      else {
+      if (type === 'create') result = await request(`${endpoint}/experiments`, { method: 'POST', headers: { 'X-CSRF-Token': session.csrfToken }, body: JSON.stringify({ title: payload.title, sourceIds: payload.sourceIds, requestId: payload.requestId, approval }) });
+      else if (type === 'delete') {
+        result = await request(`${endpoint}/experiments/${encodeURIComponent(payload.nodeId)}/rebind`, {
+          method: 'POST', headers: { 'X-CSRF-Token': session.csrfToken }, body: JSON.stringify({ bindings: payload.bindings, approval }),
+        });
+      } else {
         const patch = type === 'status' ? { status: payload.status } : { sourceIds: payload.sourceIds };
-        result = await request(`${endpoint}/experiments/${encodeURIComponent(payload.nodeId)}`, { method: 'PATCH', headers: { 'X-CSRF-Token': session.csrfToken }, body: JSON.stringify({ ...patch, revision: node?.data.revision }) });
+        result = await request(`${endpoint}/experiments/${encodeURIComponent(payload.nodeId)}`, { method: 'PATCH', headers: { 'X-CSRF-Token': session.csrfToken }, body: JSON.stringify({ ...patch, revision: node?.data.revision, approval }) });
       }
-      setEditor(null); // 已确认写入后立即结束表单；刷新失败不能诱发重复创建。
+      if (type !== 'delete') setEditor(null); // 已确认写入后立即结束表单；刷新失败不能诱发重复创建。
       const patch = type === 'create' ? result.graphPatch : null;
       const current = graphRef.current;
       const confirmed = patch && patch.projectId === current?.project.id && patch.databaseId === current?.databaseId
         ? { ...current, nodes: patch.nodes, edges: patch.edges, missingRelations: patch.missingRelations } : null;
       const refreshed = await refresh(true, type === 'create' ? result.nodeId || result.node?.id : null, confirmed);
-      if (!refreshed) setNotice('实验已保存，但关系图刷新失败。请点击刷新确认，勿重复新增。');
+      if (type === 'delete' && !refreshed) setEditor(previous => previous && { ...previous, blockDelete: true });
+      if (!refreshed) setNotice('实验已保存，但关系图尚待确认。请刷新核对。');
     } catch (failure) {
       if (failure.status === 401) { onExpired(); return; }
+      if (failure.numberingPreview) {
+        setReview({ ...failure.numberingPreview, run: token => commitExperiment(type, payload, token) });
+        return;
+      }
       if (failure.status === 409) throw new Error(`${failure.message} 请关闭此窗口并刷新后重试；本次输入未提交。`);
       if (submitted && type === 'create' && (!failure.status || failure.status >= 500)) {
         const message = failure.retrySameRequest === true ? failure.message : '新增结果尚未确认。请保留此窗口并重试同一请求，避免重复新增。';
@@ -412,6 +421,10 @@ function Canvas({ session, slug, onExpired, colorScheme }) {
       <Background gap={28} size={1} color="var(--grid)" bgColor="var(--canvas)"/>
     </ReactFlow>
     {editor && <ExperimentEditor editor={editor} nodes={nodes} edges={edges} statusOptions={statusOptions} onClose={() => setEditor(null)} onCommit={commitExperiment} onPrepareLeave={prepareLeave} statusAppearance={statusAppearance}/>}
+    {review && <NumberingReview key={review.token} review={review} onCancel={() => setReview(null)} onConfirm={async () => {
+      await review.run(review.token);
+      setReview(current => current === review ? null : current);
+    }}/>}
     {pickerOpen && <ColorPicker color={cardColor} onClose={closePicker} onChange={next => {
       if (exitingRef.current || loadingRef.current || next === colorRef.current || conflictRef.current || layoutWarningRef.current) return;
       colorRef.current = next; setCardColor(next); changed(nodesRef.current); // 立即预览，沿用三秒合并写回。

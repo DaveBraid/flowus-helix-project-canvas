@@ -43,14 +43,14 @@ test('已有倒序布局自动交换纵坐标，间距与横坐标不变',async(
  assert.equal(old.a.y,88);assert.deepEqual(orderSavedPositions(g,sorted),sorted);
 });
 
-test('合成20节点28关系：同源层级稳定、全图无卡片重叠、跨层线不穿卡片',async()=>{
+test('真实20节点28关系：同源层级稳定、全图无卡片重叠、跨层线不穿卡片',async()=>{
  const {readFile}=await import('node:fs/promises');const {edgeRoute,WIDTH,compareExperiments}=await import('../client/graph.mjs');
  const g=JSON.parse(await readFile(new URL('./fixtures/expanded-graph.json',import.meta.url),'utf8'));
  const p=await arrange(g),nodes=g.nodes.map(n=>({...n,position:p[n.id]}));
  assert.equal(nodes.length,20);assert.equal(g.edges.length,28);
  const byNum=Object.fromEntries(nodes.map(n=>[n.number,n]));
  assert.equal(byNum['2a'].position.x,byNum['2.1'].position.x);
- for(const a of nodes)for(const b of nodes)if(a.id!==b.id){const x=Math.abs(a.position.x-b.position.x),y=Math.abs(a.position.y-b.position.y);assert.ok(x>=WIDTH||y>=HEIGHT,'卡片不得重叠');if(a.position.x===b.position.x&&compareExperiments(a,b)<0)assert.ok(a.position.y<b.position.y);}
+ for(const a of nodes)for(const b of nodes)if(a.id!==b.id){const x=Math.abs(a.position.x-b.position.x),y=Math.abs(a.position.y-b.position.y);assert.ok(x>=WIDTH||y>=HEIGHT,'卡片不得重叠');if(g.edges.some(e=>e.source===a.id||e.target===a.id)&&g.edges.some(e=>e.source===b.id||e.target===b.id)&&a.position.x===b.position.x&&compareExperiments(a,b)<0)assert.ok(a.position.y<b.position.y);}
  let detours=0;
  g.edges.forEach((e,lane)=>{const a=p[e.source],b=p[e.target],route=edgeRoute({source:e.source,target:e.target,sourceX:a.x+WIDTH,sourceY:a.y+HEIGHT/2,targetX:b.x,targetY:b.y+HEIGHT/2},nodes,lane);if(route.detour)detours++;
  assert.ok(!/[LQ]/.test(route.path),'连线只使用平滑三次曲线');
@@ -71,4 +71,35 @@ test('自适应边界包含全部卡片及绕行线', async () => {
       assert.ok(p.x>=bounds.x && p.x<=bounds.x+bounds.width && p.y>=bounds.y && p.y<=bounds.y+bounds.height);
     }
   });
+});
+
+
+test('L1/V1 按最早起点分块，含孤立起点；合流与最长来源对齐', async () => {
+ const g=graph(['a','b','c','d','e','f','merge'],[['a','d'],['b','e'],['d','f'],['f','merge'],['e','merge']]);
+ for(const [id,number,createdTime] of [['a','A1','1'],['b','C1','3'],['c','B1','0']]) Object.assign(g.nodes.find(n=>n.id===id), {number,createdTime});
+ const p=await arrange(g);
+ assert.equal(p.a.x,p.b.x);assert.equal(p.b.x,p.c.x);
+ assert.ok(p.c.y+HEIGHT+48<Math.min(p.a.y,p.b.y));
+ assert.equal(p.merge.x-p.f.x,p.f.x-p.d.x);
+ assert.ok(p.merge.x>p.e.x);
+ assert.equal((p.a.y+p.b.y)/2,p.merge.y);
+});
+test('新增孤立起点追加至底部并精确保留已手调坐标',async()=>{
+ const {appendIndependentPositions}=await import('../client/graph.mjs');
+ const g=graph(['a','b','c'],[['a','b']]);
+ const positions={a:{x:24,y:90},b:{x:380,y:14}};
+ const result=appendIndependentPositions(g,positions);
+ assert.deepEqual(result,{...positions,c:{x:24,y:90+HEIGHT+96}});
+ assert.deepEqual(positions,{a:{x:24,y:90},b:{x:380,y:14}});
+});
+
+
+test('刷新为新后续补坐标，已有节点只在显式自动排列时重新计算',async()=>{
+ const {displayPositions}=await import('../client/graph.mjs');
+ const g=graph(['a','b','c'],[['a','b'],['b','c']]);
+ const known={a:{x:12,y:-430},b:{x:700,y:0}};
+ const positions=await displayPositions(g,known);
+ assert.deepEqual({a:positions.a,b:positions.b},known);
+ assert.ok(Math.abs(positions.c.y-known.b.y)>=HEIGHT);
+ assert.notDeepEqual((await arrange(g)).a,known.a);
 });

@@ -98,7 +98,7 @@ test('布局只保存坐标，拒绝跨项目节点与旧版本，采用原位 P
     return { data: { properties: { 'Canvas 状态': stored } }, etag: 'v2' };
   } };
   const projects = new Projects(api);
-  projects.load = async () => ({ project: { id: 'project' }, databaseId: 'db', nodes: [{ id: 'a' }], revision: 'v1', layout: null });
+  projects.load = async () => ({ project: { id: 'project' }, databaseId: 'db', nodes: [{ id: 'a' }], edges: [], revision: 'v1', layout: null });
   await assert.rejects(projects.save('test', { revision: 'old', positions: {} }), { status: 409 });
   await assert.rejects(projects.save('test', { revision: 'v1', positions: { foreign: { x: 1, y: 2 } } }), { status: 400 });
   const result = await projects.save('test', { revision: 'v1', positions: { a: { x: 1.2, y: 2.8, zoom: 8 } }, viewport: {} });
@@ -107,7 +107,7 @@ test('布局只保存坐标，拒绝跨项目节点与旧版本，采用原位 P
   await assert.rejects(projects.save('test', { revision:'v1', positions:{}, cardColor:'url(evil)' }), {status:400});
   const colored = await projects.save('test', { revision:'v1', positions:{a:{x:1,y:3}}, cardColor:'#AABBCC' });
   assert.equal(colored.layout.cardColor, '#aabbcc');
-  projects.load = async () => ({ project:{id:'project'}, databaseId:'db', nodes:[{id:'a'}], revision:'v1', layout:colored.layout });
+  projects.load = async () => ({ project:{id:'project'}, databaseId:'db', nodes:[{id:'a'}], edges:[], revision:'v1', layout:colored.layout });
   const moved = await projects.save('test', { revision:'v1', positions:{a:{x:4,y:5}} });
   assert.equal(moved.layout.cardColor, '#aabbcc'); // 兼容未发送颜色的旧客户端。
 
@@ -139,7 +139,7 @@ test('新简写保存颜色不能提前确认旧嵌入已同步', async () => {
   if(method==='PATCH')stored=body.properties['Canvas 状态'];
   return {data:{properties:{'Canvas 状态':stored}},etag:'v2'};
  }});
- projects.load=async()=>({project:{id:'p'},databaseId:'db',nodes:[{id:'a'}],revision:'v1',layout:{schemaVersion:1,ownerProjectId:'p',experimentDatabaseId:'db',urlSlug:'old',nodes:{a:{x:0,y:0}}}});
+ projects.load=async()=>({project:{id:'p'},databaseId:'db',nodes:[{id:'a'}],edges:[],revision:'v1',layout:{schemaVersion:1,ownerProjectId:'p',experimentDatabaseId:'db',urlSlug:'old',nodes:{a:{x:0,y:0}}}});
  const result=await projects.save('new',{revision:'v1',positions:{a:{x:0,y:0}},cardColor:'#112233'});
  assert.equal(result.layout.urlSlug,'old');
  assert.equal(result.layout.cardColor,'#112233');

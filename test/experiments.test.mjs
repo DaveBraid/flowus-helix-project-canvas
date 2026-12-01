@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Projects, FlowUs, ServiceError } from '../server/flowus.mjs';
+import { stageNumbers } from '../server/numbering.mjs';
 import { pendingExperimentTitle, richText } from '../server/experiments.mjs';
 
 const ids = Array.from({ length: 8 }, (_, i) => `${i + 1}`.repeat(8) + '-1111-4111-8111-' + `${i + 1}`.repeat(12));
@@ -10,12 +11,23 @@ const heading = (text, n = 1) => ({ id: `heading-${text}`, type: `heading_${n}`,
 const paragraph = text => ({ id: text, type: 'paragraph', paragraph: { rich_text: [richText(text)], color: 'default' } });
 function fixture() {
   const calls = []; let postFailure; let appendResponseLost = false; let currentProject = projectId;
-  const graph = { project: { id: projectId }, databaseId: dbId, legacyNumbering: true, nodes: [a, b, c].map((id, i) => ({ id, title: `实验 ${i}`, number: `${i + 1}`, revision, sourceIds: [] })), edges: [{ source: a, target: b }] };
+  const graph = { project: { id: projectId }, databaseId: dbId, nodes: [a, b, c].map((id, i) => ({ id, title: `实验 ${i}`, number: `${i + 1}`, revision, sourceIds: [] })), edges: [{ source: a, target: b }] };
   const db = { id: dbId, properties: { 实验内容: { type: 'title' }, 来源实验: { type: 'relation', relation: { database_id: dbId } }, 状态: { type: 'select', select: { options: [{ name: '计划中' }, { name: '进行中' }] } }, 编号: { type: 'formula' } } };
   const template = [heading('本阶段问题聚焦'), heading('计划行动'), { type: 'to_do', to_do: { rich_text: [], checked: false } }, heading('下一阶段聚焦问题')];
   const bodies = new Map([a, b].map(id => [id, [heading('记录'), paragraph('不继承的旧结果'), heading('下一阶段聚焦问题'), paragraph(`聚焦-${id}`), heading('附录'), paragraph('不继承的附录')]]));
   const pages = new Map([a, b, c].map(id => [id, { id, parent: { database_id: dbId }, last_edited_time: time }]));
   pages.set(templateId, { id: templateId, last_edited_time: time });
+  function canonicalize() {
+    const numbers = stageNumbers(graph);
+    for (const node of graph.nodes) {
+      node.number = numbers.get(node.id);
+      node.title = node.number + '. 实验';
+      node.sourceIds = graph.edges.filter(edge => edge.target === node.id).map(edge => edge.source);
+      pages.get(node.id).properties = { 实验内容: { type:'title', title:[richText(node.title)] },
+        来源实验: { type:'relation', relation:node.sourceIds.map(id => ({ id })) } };
+    }
+  }
+  canonicalize();
   const api = {
     all: async (method, path) => {
       calls.push({ method, path });
@@ -48,9 +60,26 @@ function fixture() {
       if (method === 'PATCH' && path === '/pages/' + createdId) {
         const page = pages.get(createdId);
         Object.assign(page.properties, structuredClone(body.properties));
+        const node = { id:createdId, title:page.properties.实验内容.title[0].plain_text,
+          createdTime:time, revision, sourceIds:page.properties.来源实验.relation.map(item => item.id) };
+        node.number = node.title.split(' ')[0].slice(0,-1);
+        graph.nodes.push(node);
+        graph.edges.push(...node.sourceIds.map(source => ({ source, target:createdId })));
         return { data: structuredClone(page), etag: 'W/"updated"' };
       }
-      if (method === 'PATCH' && path.startsWith('/pages/')) return { data: {}, etag: 'W/"updated"' };
+      if (method === 'PATCH' && path.startsWith('/pages/')) {
+        const id = path.split('/').at(-1), page = pages.get(id), node = graph.nodes.find(item => item.id === id);
+        Object.assign(page.properties, structuredClone(body.properties));
+        if (body.properties.实验内容) {
+          node.title = body.properties.实验内容.title.map(item => item.plain_text).join('');
+          node.number = node.title.split(' ')[0].slice(0,-1);
+        }
+        if (body.properties.来源实验) {
+          node.sourceIds = body.properties.来源实验.relation.map(item => item.id);
+          graph.edges = graph.edges.filter(edge => edge.target !== id).concat(node.sourceIds.map(source => ({ source, target:id })));
+        }
+        return { data:structuredClone(page), etag: 'W/"updated"' };
+      }
       throw new Error(`Unexpected request: ${method} ${path}`);
     },
   };
@@ -60,7 +89,7 @@ function fixture() {
     pendingCopies: [...pages.values()].map(page => ({ id: page.id, title: pendingExperimentTitle(page) })).filter(copy => copy.title),
   });
   projects.resolve = async () => ({ id: currentProject });
-  return { projects, calls, graph, template, bodies, pages, db,
+  return { projects, calls, graph, template, bodies, pages, db, canonicalize,
     failPost: (when = 'before') => { postFailure = when; },
     loseAppendResponse: () => { appendResponseLost = true; },
     moveProject: () => { currentProject = foreignId; } };
@@ -106,24 +135,42 @@ test('新建实验继承来源附件和模板媒体，内部文件仅写入稳�
 test('同一请求并发和成功重试不重复创建，改变内容409', async () => {
   const { projects, calls } = fixture();
   const values = await Promise.all([projects.createExperiment('test', input), projects.createExperiment('test', input)]);
-  assert.deepEqual(values[0], values[1]);
+  const { graphPatch, ...created } = values[0];
+  assert.deepEqual(created, values[1]);
   await projects.createExperiment('test', input); assert.equal(calls.filter(c => c.method === 'POST').length, 1);
   await assert.rejects(projects.createExperiment('test', { ...input, title: '不同内容' }), { status: 409 });
 });
-test('分支推进编号用于正常新建，独立新起点在写入前拒绝', async () => {
+/** 从 409 响应取得服务器实际预览，验证确认前只读。 */
+async function previewBefore(run, calls) {
+  const writes = () => calls.filter(call => ['POST', 'PATCH'].includes(call.method)).length;
+  const start = writes();
+  let preview;
+  await assert.rejects(run(), error => Boolean(preview = error.details?.numberingPreview));
+  assert.equal(writes(), start);
+  return preview;
+}
+
+test('新增第二个起点先确认旧标题，再原生复制并跳过空引述', async () => {
   const f = fixture();
-  f.graph.legacyNumbering = false;
-  f.graph.edges.push({ source: a, target: c });
-  await assert.rejects(f.projects.createExperiment('test', { ...input, sourceIds: [] }), /多起点/);
-  assert.ok(f.calls.every(call => !['POST', 'PATCH'].includes(call.method)));
-  await f.projects.createExperiment('test', { ...input, title: '后续实验', sourceIds: [b] });
-  const title = save(f.calls).body.properties.实验内容.title;
-  assert.equal(title[0].plain_text, '1·2. 后续实验');
+  f.graph.edges.push({ source:a, target:c });
+  f.canonicalize();
+  const payload = { ...input, sourceIds:[] };
+  const preview = await previewBefore(() => f.projects.createExperiment('test', payload), f.calls);
+  assert.equal(preview.changes.length, 3);
+  assert.deepEqual(preview.changes[0], {id:a, oldNumber:'1', oldTitle:'1. 实验', newNumber:'A1', newTitle:'A1. 实验'});
+  const result = await f.projects.createExperiment('test', { ...payload, approval:preview.token });
+  assert.equal(result.nodeId, createdId);
+  assert.equal(result.needsReconcile, undefined);
+  assert.equal(save(f.calls).body.properties.实验内容.title[0].plain_text, 'B1. 合并后的实验');
+  assert.equal(append(f.calls), undefined);
+  assert.equal(f.bodies.get(createdId).length, f.template.length);
+  assert.deepEqual(f.graph.nodes.map(node => node.number), ['A1','A1·1','A2·1','B1']);
 });
+
 test('新编号的合流可在正常创建入口保存各来源和引述', async () => {
   const f = fixture();
-  f.graph.legacyNumbering = false;
   f.graph.edges.push({ source: a, target: c });
+  f.canonicalize();
   f.bodies.set(c, [heading('下一阶段聚焦问题'), paragraph('C 分支聚焦')]);
   await f.projects.createExperiment('test', { ...input, sourceIds: [c,b] });
   const fields = save(f.calls).body.properties;
@@ -181,10 +228,11 @@ test('编辑拒绝旧版、移出表、未知状态、跨表来源、自引用�
     f = fixture(); await assert.rejects(f.projects.updateExperiment('test', a, { ...patch, revision }), { status }); assert.equal(f.calls.some(c => c.method === 'PATCH'), false);
   }
 });
-test('保留不可见外部来源：状态可改，提交来源修改则失败关闭', async () => {
+test('不可见的外部来源熔断：状态和来源均禁止写入', async () => {
   const f = fixture(); f.graph.nodes[2].sourceIds = [foreignId];
-  await f.projects.updateExperiment('test', c, { status: '进行中', revision });
+  await assert.rejects(f.projects.updateExperiment('test', c, { status: '进行中', revision }), { status: 409 });
   await assert.rejects(f.projects.updateExperiment('test', c, { sourceIds: [], revision }), { status: 409 });
+  assert.ok(!f.calls.some(call => call.method === 'PATCH'));
 });
 test('已完成创建LRU可淘汰，未确认请求不会被丢弃', async () => {
   const f = fixture();
@@ -212,7 +260,7 @@ test('保存新实验时写入预计连续编号，不重复读取实验表结�
   const { projects, calls, graph } = fixture();
   graph.nodes.forEach((node,i)=>{node.createdTime=`2026-01-0${i+1}T00:00:00.000Z`;});
   await projects.createExperiment('test', { ...input, sourceIds: [b] });
-  assert.equal(save(calls).body.properties.实验内容.title[0].text.content,'4. 合并后的实验');
+  assert.equal(save(calls).body.properties.实验内容.title[0].text.content,'A3. 合并后的实验');
   assert(!calls.some(c=>c.path===`/databases/${dbId}`));
 });
 
@@ -220,14 +268,16 @@ test('完整创建响应直接返回真实图；编号变化或响应不完整�
   for (const mode of ['append', 'branch', 'incomplete', 'child-index']) {
     const f = fixture();
     if (mode === 'child-index') f.graph.syncChildren = true;
-    f.graph.nodes = f.graph.nodes.slice(0, 2).map((n, i) => ({ ...n, title: `${i + 1}. 实验`, createdTime: `2026-01-0${i + 1}T00:00:00Z` }));
+    f.graph.nodes = f.graph.nodes.slice(0, 2).map((n, i) => ({ ...n, title: `${i + 1}. 实验`, number: String(i + 1), createdTime: `2026-01-0${i + 1}T00:00:00Z` }));
     const original = f.projects.api.request;
     f.projects.api.request = async (method, path, body, ...rest) => {
       const result = await original(method, path, body, ...rest);
       if (method === 'PATCH' && path === '/pages/' + createdId && mode === 'incomplete') delete result.data.created_time;
       return result;
     };
-    const result = await f.projects.createExperiment('test', { ...input, sourceIds: [mode === 'branch' ? a : b] });
+    const payload = { ...input, sourceIds: [mode === 'branch' ? a : b] };
+    if (mode === 'branch') payload.approval = (await previewBefore(() => f.projects.createExperiment('test', payload), f.calls)).token;
+    const result = await f.projects.createExperiment('test', payload);
     if (mode === 'append') {
       assert.equal(result.graphPatch.nodes.at(-1).id, createdId);
       assert.equal(result.graphPatch.nodes.at(-1).title, '3. 合并后的实验');
@@ -258,6 +308,109 @@ test('模板缓存每次核对版本、返回独立副本，改版和归档不�
 });
 test('缓存模板和来源内容合计仍执行块数上限',async()=>{
  const f=fixture();await f.projects.experiments.template();f.projects.experiments.templateCache.count=2000;
- await assert.rejects(f.projects.createExperiment('test',{...input,sourceIds:[a]}),{status:413});
+ await assert.rejects(f.projects.createExperiment('test',{...input,sourceIds:[b]}),{status:413});
  assert.equal(f.calls.some(c=>c.method==='POST'),false);
+});
+
+
+test('全部取消来源需要先确认新起点改号，再只改关系和获批标题', async () => {
+  const f = fixture();
+  const payload = { sourceIds:[], revision };
+  const preview = await previewBefore(() => f.projects.updateExperiment('test', b, payload), f.calls);
+  assert.deepEqual(preview.changes.map(c => [c.oldNumber,c.newNumber]), [['A2','B1'],['B1','C1']]);
+  const result = await f.projects.updateExperiment('test', b, { ...payload, approval:preview.token });
+  assert.equal(result.needsReconcile, undefined);
+  assert.deepEqual(f.graph.nodes.find(node => node.id === b).sourceIds, []);
+  assert.ok(f.calls.filter(call => call.method === 'PATCH').every(call => call.path.startsWith('/pages/')));
+});
+
+test('删除前一键为两个下游重选与清空来源，R1 确认后保留正文', async () => {
+  const f = fixture();
+  f.graph.edges.push({ source:a, target:c });
+  f.canonicalize();
+  const before = structuredClone(f.bodies);
+  const bindings = [{ id:b, revision, sourceIds:[] }, { id:c, revision, sourceIds:[b] }];
+  const run = approval => f.projects.experiments.rebindBeforeDelete('test', a, { bindings, approval });
+  const preview = await previewBefore(run, f.calls);
+  assert.deepEqual(preview.changes.map(c => c.newNumber), ['A1','B1','B2']);
+  const result = await run(preview.token);
+  assert.deepEqual(result, { applied:2 });
+  assert.deepEqual(f.bodies, before);
+  assert.deepEqual(f.graph.edges, [{source:b,target:c}]);
+  assert.ok(f.pages.has(a));
+  const writes = f.calls.filter(call => call.method === 'PATCH');
+  assert.ok(writes.every(call => call.path.startsWith('/pages/') && !call.body.children));
+  assert.deepEqual(writes.slice(0,2).map(call => Object.keys(call.body.properties)), [['来源实验'],['来源实验']]);
+});
+
+test('删除前重绑拒绝陈旧清单、选中删除目标与成环，写入前失败', async () => {
+  const f = fixture();
+  f.graph.edges.push({source:a,target:c});
+  f.canonicalize();
+  for (const bindings of [
+    [{id:b,revision,sourceIds:[]}],
+    [{id:b,revision,sourceIds:[a]},{id:c,revision,sourceIds:[]}],
+    [{id:b,revision,sourceIds:[c]},{id:c,revision,sourceIds:[b]}],
+  ]) await assert.rejects(f.projects.experiments.rebindBeforeDelete('test', a, {bindings}));
+  assert.ok(f.calls.every(call => call.method !== 'PATCH'));
+});
+
+test('HTTP 刷新迁入旧编号及删除重绑入口必须往返 R1 确认', async t => {
+  const {createApp} = await import('../server/index.mjs');
+  const f = fixture();
+  f.graph.legacyNumbering = true; // 历史标记也按 N2 迁入。
+  for (const [i, node] of f.graph.nodes.entries()) {
+    node.number = String(i + 1);
+    node.title = node.number + '. 旧标题';
+    f.pages.get(node.id).properties.实验内容.title = [richText(node.title)];
+  }
+  const origin = 'http://localhost';
+  const app = createApp({ auth:{fromRequest:()=>({}), csrf:(_,token)=>token === 'test'}, projects:f.projects, origin });
+  t.after(() => app.close());
+  await new Promise((resolve,reject) => {
+    app.once('error',reject);
+    app.listen(0,'127.0.0.1',resolve);
+  });
+  const endpoint = 'http://127.0.0.1:' + app.address().port + '/api/projects/test';
+  const submit = async (path,payload) => {
+    const reply=await fetch(endpoint+path,{method:'POST',headers:{Origin:origin,'X-CSRF-Token':'test','Content-Type':'application/json'},body:JSON.stringify(payload)});
+    return [reply.status,await reply.json()];
+  };
+  let [status, data] = await submit('/reconcile', {});
+  assert.equal(status,409);
+  assert.equal(data.numberingPreview.changes.length,3);
+  assert.equal(f.calls.filter(call=>call.method==='PATCH').length,0);
+  [status, data] = await submit('/reconcile', {approval:data.numberingPreview.token});
+  assert.equal(status,200); assert.equal(data.changed,3);
+  assert.deepEqual(data.graph.nodes.map(node=>node.number),['A1','A2','B1']);
+  const bindings = [{id:b,revision,sourceIds:[]}];
+  const api = '/experiments/' + a + '/rebind';
+  const before = f.calls.filter(call=>call.method==='PATCH').length;
+  [status,data] = await submit(api,{bindings});
+  assert.equal(status,409);
+  assert.equal(f.calls.filter(call=>call.method==='PATCH').length,before);
+  [status,data] = await submit(api,{bindings,approval:data.numberingPreview.token});
+  assert.equal(status,200);
+  assert.deepEqual(data,{applied:1});
+  assert.deepEqual(f.graph.nodes.find(node=>node.id===b).sourceIds,[]);
+  assert.ok(f.pages.has(a));
+});
+
+test('批准后的来源竞态不能顺带写入预览之外的标题', async () => {
+  const f=fixture();
+  const payload={sourceIds:[],revision};
+  const preview=await previewBefore(()=>f.projects.updateExperiment('test',b,payload),f.calls);
+  const request=f.projects.api.request;
+  f.projects.api.request=async (method,path,body,...args)=>{
+    const result=await request(method,path,body,...args);
+    if(method==='PATCH' && body.properties.来源实验) {
+      const node=f.graph.nodes.find(node=>node.id===c);
+      node.title='1. 外部刚改的标题';
+      f.pages.get(c).properties.实验内容.title=[richText(node.title)];
+    }
+    return result;
+  };
+  const result=await f.projects.updateExperiment('test',b,{...payload,approval:preview.token});
+  assert.equal(result.needsReconcile,true);
+  assert.equal(f.calls.filter(call=>call.method==='PATCH').length,1);
 });

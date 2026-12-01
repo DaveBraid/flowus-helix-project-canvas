@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import { ServiceError, plain, alive } from './flowus.mjs';
 
-const prefix = /^\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+|[a-z])?\.?\s+/i;
+const prefix = /^(?:[A-Z]+\d+(?:\.\d+)*(?:·\d+)?\.\s+|\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+|[a-zA-Z])?\.?\s+)/;
 
 /** 合流回到各来源共有的最深分支，按路径段比较，避免把 2.1 和 2.10 当成同一分支。 */
 function commonBranch(branches) {
@@ -13,15 +14,30 @@ function commonBranch(branches) {
   return shared.join('.');
 }
 
-/** 按来源关系计算分支路径与阶段序号。显式保留旧规则的项目继续使用 DAG 编号。 */
-export function stageNumbers({ nodes, edges, legacyNumbering = false }) {
+/** 生成 A…Z、AA… 的前缀，保留 M 给跨起点合流。 */
+function rootPrefix(index) {
+  let value = index + (index >= 12 ? 2 : 1);
+  let result = '';
+  while (value) {
+    value--;
+    result = String.fromCharCode(65 + value % 26) + result;
+    value = Math.floor(value / 26);
+  }
+  return result;
+}
+
+/** 按完整来源关系计算编号；单起点沿用旧格式，多起点按各自前缀计数。 */
+export function stageNumbers({ nodes, edges, missingRelations }) {
+  if (missingRelations) throw new ServiceError(409, '来源关系不完整或含表外来源，已停止编号及编辑');
   // 用创建时间和页面 ID 固定同级次序，重编后的标题不参与排序。
+  const known = new Set(nodes.map(node => node.id));
+  if (nodes.some(node => node.sourceIds?.some(id => !known.has(id)))) throw new ServiceError(409, '来源关系不完整或含表外来源，已停止编号及编辑');
   const ordered = [...nodes].sort((a, b) => (a.createdTime || '').localeCompare(b.createdTime || '') || a.id.localeCompare(b.id));
   const rank = new Map(ordered.map((n, i) => [n.id, i]));
   const incoming = new Map(ordered.map(n => [n.id, []]));
   const outgoing = new Map(ordered.map(n => [n.id, []]));
   for (const e of edges) {
-    if (!incoming.has(e.target) || !outgoing.has(e.source)) continue;
+    if (!incoming.has(e.target) || !outgoing.has(e.source)) throw new ServiceError(409, '来源关系不完整或含表外来源，已停止编号及编辑');
     if (!incoming.get(e.target).includes(e.source)) {
       incoming.get(e.target).push(e.source); outgoing.get(e.source).push(e.target);
     }
@@ -38,8 +54,8 @@ export function stageNumbers({ nodes, edges, legacyNumbering = false }) {
     }
   }
   if (topo.length !== nodes.length) throw new ServiceError(409, '实验关系存在循环，未自动重编编号');
-  if (legacyNumbering) return legacyStageNumbers(topo, incoming, outgoing, compare);
-  if (roots.length > 1) throw new ServiceError(409, '多起点的分支编号规则尚未确认');
+  const prefixes = new Map(roots.map((id, index) => [id, roots.length > 1 ? rootPrefix(index) : '']));
+  const tracks = new Map();
 
   const numbers = new Map();
   const paths = new Map();
@@ -48,45 +64,27 @@ export function stageNumbers({ nodes, edges, legacyNumbering = false }) {
   const branchCounts = new Map();
   for (const id of topo) {
     const sources = incoming.get(id);
+    const sourceTracks = new Set(sources.map(source => tracks.get(source)));
+    const track = sources.length === 0 ? prefixes.get(id) : sourceTracks.size === 1 ? tracks.get(sources[0]) : 'M';
+    tracks.set(id, track);
     let branch = '';
     if (sources.length === 1) branch = starts.get(id) ?? paths.get(sources[0]);
-    if (sources.length > 1) branch = commonBranch(sources.map(source => paths.get(source)));
-    const stage = (stages.get(branch) || 0) + 1;
-    stages.set(branch, stage);
+    if (sources.length > 1 && sourceTracks.size === 1) branch = commonBranch(sources.map(source => paths.get(source)));
+    const scope = track + branch;
+    const stage = (stages.get(scope) || 0) + 1;
+    stages.set(scope, stage);
     paths.set(id, branch);
-    numbers.set(id, branch ? branch + '·' + stage : String(stage));
+    numbers.set(id, track + (branch ? branch + '·' + stage : String(stage)));
 
     // 流入合流节点的边不占分支号。同一分支先合流再分叉时，子分支号接着分配。
     const children = outgoing.get(id).filter(target => incoming.get(target).length === 1);
     if (children.length < 2) continue;
-    const used = branchCounts.get(branch) || 0;
+    const used = branchCounts.get(scope) || 0;
     children.sort(compare).forEach((target, index) => {
       const suffix = String(used + index + 1);
       starts.set(target, branch ? branch + '.' + suffix : suffix);
     });
-    branchCounts.set(branch, used + children.length);
-  }
-  return numbers;
-}
-
-/** 沿用显式保留项目的原 DAG 编号，包括多起点、合流和旧分支号。 */
-function legacyStageNumbers(topo, incoming, outgoing, compare) {
-  const branches = new Map();
-  for (const [id, targets] of outgoing) {
-    if (targets.length > 1) branches.set(id, targets.filter(t => incoming.get(t).length === 1).sort(compare));
-  }
-  const numbers = new Map(), branchCounts = new Map(); let largest = 0;
-  for (const id of topo) {
-    const sources = incoming.get(id);
-    const siblings = sources.length === 1 ? branches.get(sources[0]) : null;
-    if (siblings?.includes(id)) {
-      const major = Number(numbers.get(sources[0]).split('.')[0]) + 1;
-      const branch = (branchCounts.get(major) || 0) + 1; branchCounts.set(major, branch);
-      numbers.set(id, `${major}.${branch}`); largest = Math.max(largest, major);
-    } else {
-      const major = Math.max(largest + 1, ...sources.map(s => Number(numbers.get(s).split('.')[0]) + 1));
-      numbers.set(id, String(major)); largest = major;
-    }
+    branchCounts.set(scope, used + children.length);
   }
   return numbers;
 }
@@ -125,26 +123,44 @@ function childLinkChanges(graph) {
   return changes;
 }
 
-/** 刷新时复核编号与下级导航，合并同页写入并验证版本。 */
-export async function reconcileNumbers(projects, slug) {
-  const graph = await projects.load(slug);
-  if (graph.missingRelations) {
-    const known = new Set(graph.nodes.map(n => n.id));
-    const missing = new Set(graph.nodes.flatMap(n => n.sourceIds || []).filter(id => !known.has(id)));
-    // 仅确认回收站中的来源可忽略；404 也可能无权限，不能误判成删除。
-    if (!missing.size) throw new ServiceError(409, '来源关系不完整，未重编编号');
-    for (const id of missing) {
-      const { data: source } = await projects.api.request('GET', `/pages/${id}`);
-      if (alive(source) || source.parent?.database_id !== graph.databaseId) throw new ServiceError(409, '存在表外或不可确认的来源，请在 FlowUs 检查后刷新；未重编编号');
-    }
+/** 对已有页面生成明确的改号清单，预览和写回使用同一标题算法。 */
+export function numberingChanges(graph, numbers, titles = new Map()) {
+  return graph.nodes.flatMap(node => {
+    const newNumber = numbers.get(node.id);
+    const newTitle = `${newNumber}. ${(titles.get(node.id) ?? node.title).replace(prefix, '')}`;
+    if (node.title === newTitle) return [];
+    return [{ id: node.id, oldNumber: node.number, oldTitle: node.title, newNumber, newTitle }];
+  }).sort((a, b) => a.id.localeCompare(b.id));
+}
+
+/** 确认绑定当前项目、版本、来源与具体操作。状态漂移时重新发出预览。 */
+export function confirmNumbering(graph, changes, operation, approval) {
+  const snapshot = graph.nodes.map(node => [node.id, node.revision, node.title, [...(node.sourceIds || [])].sort()]).sort(([a], [b]) => a.localeCompare(b));
+  const token = createHash('sha256').update(JSON.stringify([graph.project?.id, graph.databaseId, snapshot, operation, changes])).digest('hex');
+  if ((changes.length || approval) && token !== approval) {
+    throw new ServiceError(409, changes.length ? '请确认已有实验的改号清单' : '实验数据已更新，请刷新后重试', changes.length ? { numberingPreview: { token, changes } } : undefined);
   }
+}
+
+/** 刷新时复核编号与下级导航；操作写入后的协调只接受已预览的同一批改号。 */
+export async function reconcileNumbers(projects, slug, { approval, allowedChanges } = {}) {
+  const graph = await projects.load(slug);
   const numbers = stageNumbers(graph);
+  const changes = numberingChanges(graph, numbers);
+  if (allowedChanges) {
+    const allowed = new Map(allowedChanges.map(change => [change.id, change]));
+    if (changes.some(change => {
+      const previous = allowed.get(change.id);
+      return previous?.oldTitle !== change.oldTitle || previous?.newTitle !== change.newTitle;
+    })) throw new ServiceError(409, '写入后出现新的改号，请刷新并确认');
+  } else confirmNumbering(graph, changes, 'reconcile', approval);
+  const changedIds = new Set(changes.map(change => change.id));
   const childChanges = childLinkChanges(graph);
   let changed = 0, changedChildren = 0, confirmed;
   try {
     for (const node of graph.nodes) {
       const number = numbers.get(node.id);
-      const changeTitle = node.title !== `${number}. ${node.title.replace(prefix, '')}`;
+      const changeTitle = changedIds.has(node.id);
       const changeChildren = childChanges.has(node.id);
       if (!changeTitle && !changeChildren) continue;
       const { data: page, etag } = await projects.api.request('GET', `/pages/${node.id}`);

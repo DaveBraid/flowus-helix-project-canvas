@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { stageNumbers } from './numbering.mjs';
 import { Experiments, pageRevision, pendingExperimentTitle } from './experiments.mjs';
 
 export class ServiceError extends Error {
@@ -82,11 +83,11 @@ export class FlowUs {
       const params = { ...body, page_size: 100, ...(cursor ? { start_cursor: cursor } : {}) };
       const url = method === 'GET' ? `${path}?${new URLSearchParams(params)}` : path;
       const { data } = await this.request(method, url, method === 'GET' ? undefined : params);
-      if (!Array.isArray(data.results)) throw new ServiceError(503, 'FlowUs 分页响应不完整');
+      if (!Array.isArray(data.results) || typeof data.has_more !== 'boolean' || (!data.has_more && data.next_cursor)) throw new ServiceError(503, 'FlowUs 分页响应不完整');
       values.push(...data.results);
       if (!data.has_more) break;
       cursor = data.next_cursor;
-      if (!cursor || seen.has(cursor) || values.length > 10000) throw new ServiceError(503, 'FlowUs 分页异常');
+      if (typeof cursor !== 'string' || !cursor || seen.has(cursor) || values.length > 10000) throw new ServiceError(503, 'FlowUs 分页异常');
       seen.add(cursor);
     } while (true);
     return values;
@@ -121,7 +122,6 @@ export class Projects {
     this.slugField = options.slugField || '项目 URL 名'; this.layoutField = options.layoutField || 'Canvas 状态';
     this.cache = new Map(); this.pending = new Map(); this.ttl = options.ttl ?? 30000;
     this.allowed = options.allowed || []; this.publicOrigin = options.publicOrigin || '';
-    this.legacyNumberingIds = new Set(options.legacyNumberingIds ?? (process.env.LEGACY_NUMBERING_PROJECT_IDS || '').split(',').map(id => id.trim()).filter(Boolean));
     this.mutations = new Map(); this.cacheVersions = new Map();
     this.experiments = new Experiments(this, options.templateId ?? process.env.FLOWUS_EXPERIMENT_TEMPLATE_ID ?? '');
   }
@@ -177,27 +177,35 @@ export class Projects {
     const syncChildren = children?.type === 'relation' && children.relation?.database_id === db.id
       && children.id && sources.relation.synced_property_id !== children.id && !children.relation.synced_property_id;
     const records = await this.api.all('POST', `/databases/${db.id}/query`);
+    if (records.some(record => typeof record?.id !== 'string' || !record.id) || new Set(records.map(record => record.id)).size !== records.length) {
+      throw new ServiceError(409, '实验记录分页不完整，已停止编号及编辑');
+    }
     const relationFields = syncChildren && !forCreate ? ['来源实验', '下级实验'] : ['来源实验'];
-    for (const record of relations ? records : []) for (const field of relationFields) {
+    for (const record of relations ? records.filter(record => alive(record) && !pendingExperimentTitle(record)) : []) for (const field of relationFields) {
       const relation = record.properties?.[field];
-      if (!relation?.id) throw new ServiceError(503, '实验来源属性缺少标识，无法确认关联完整性');
-      // 官方模型直接携带关联数组；长列表保守分页，显式截断或异常结构也补读。
-      if (relation.type === 'relation' && Array.isArray(relation.relation) && relation.relation.length < 20 && relation.has_more !== true && !relation.next_cursor && relation.relation.every(item => item && typeof item.id === 'string')) continue;
+      const raw = relation?.relation;
+      const validIds = values => Array.isArray(values) && values.every(item => typeof item?.id === 'string' && item.id.length > 0);
+      if (!relation?.id || relation.type !== 'relation' || !validIds(raw) || (relation.has_more !== undefined && typeof relation.has_more !== 'boolean')) throw new ServiceError(409, '实验来源或下级关系读取残缺，已停止编号及编辑');
+      // 公开接口对短列表可能省略分页标记；长列表或显式截断必须补读完整属性。
+      if (raw.length < 20 && relation.has_more !== true && !relation.next_cursor) continue;
       const items = await this.api.all('GET', `/pages/${record.id}/properties/${encodeURIComponent(relation.id)}`);
-      relation.relation = items.flatMap(item => item.relation ? (Array.isArray(item.relation) ? item.relation : [item.relation]) : [item]); // 兼容直接 IdRef 与旧版 relation 包装。
-      if (relation.relation.some(item => !item || typeof item.id !== 'string')) throw new ServiceError(503, '实验关联响应不完整');
+      const complete = items.flatMap(item => item?.relation ?? [item]);
+      const ids = new Set(complete.map(item => item?.id));
+      if (!validIds(complete) || (relation.has_more === true && complete.length <= raw.length) || raw.some(item => !ids.has(item.id))) {
+        throw new ServiceError(409, '实验关联分页不完整，已停止编号及编辑');
+      }
+      relation.relation = complete;
     }
     const { nodes, edges, missingRelations } = graphRecords(records);
-    const legacyNumbering = this.legacyNumberingIds.has(page.id);
     // 创建只需真实归属、关系和表结构，不读取无关的画布布局属性。
     if (forCreate) {
       const pendingCopies = records.filter(alive).map(record => ({ id: record.id, title: pendingExperimentTitle(record) })).filter(record => record.title);
-      return { project: { id: page.id }, databaseId: db.id, databaseSchema: db, nodes, edges, missingRelations, legacyNumbering, pendingCopies, syncChildren };
+      return { project: { id: page.id }, databaseId: db.id, databaseSchema: db, nodes, edges, missingRelations, pendingCopies, syncChildren };
     }
     const childLinks = relations && syncChildren ? {
       propertyId: children.id,
       records: Object.fromEntries(records.map(record =>
-        [record.id, record.properties['下级实验'].relation.map(item => item.id)]))
+        [record.id, (record.properties?.['下级实验']?.relation || []).map(item => item.id)]))
     } : undefined;
     let layoutProperty = property(page, this.layoutField);
     if (!layoutProperty || layoutProperty.type !== 'rich_text') throw new ServiceError(409, '项目缺少文本类型的 Canvas 状态属性');
@@ -221,14 +229,14 @@ export class Projects {
         } else layoutWarning = '画布所属项目或实验表不匹配，未覆盖原数据';
       } catch { layoutWarning = '画布状态格式有误，未覆盖原数据'; }
     }
-    return { project: { id: page.id, title: plain(Object.values(page.properties).find(p => p.type === 'title')?.title), slug }, nodes, edges, statusOptions: (db.properties?.['状态']?.select?.options || []).map(option => option.name), layout, revision: etag, databaseId: db.id, layoutWarning, missingRelations, legacyNumbering, childLinks };
+    return { project: { id: page.id, title: plain(Object.values(page.properties).find(p => p.type === 'title')?.title), slug }, nodes, edges, statusOptions: (db.properties?.['状态']?.select?.options || []).map(option => option.name), layout, revision: etag, databaseId: db.id, layoutWarning, missingRelations, childLinks };
   }
   /** 原位更新同一画布属性；输入坐标和旧版本，输出确认后的持久状态。 */
   async save(slug, { revision, positions, cardColor }) {
     if (typeof revision !== 'string' || !revision) throw new ServiceError(409, '缺少页面版本，请刷新后重试');
     if (cardColor !== undefined && (typeof cardColor !== 'string' || !/^#[0-9a-f]{6}$/i.test(cardColor))) throw new ServiceError(400, '卡片颜色必须是 RGB 十六进制颜色');
-    // 保存只需核验当前项目、实验归属及页面版本，不需要逐条读取连线。
-    const graph = await this.load(slug, { relations: false });
+    const graph = await this.load(slug);
+    stageNumbers(graph); // 来源不完整时，布局编辑也保持只读。
     if (graph.layoutWarning) throw new ServiceError(409, graph.layoutWarning);
     if (revision !== graph.revision) throw new ServiceError(409, '项目已更新，请刷新后重试');
     if (!positions || typeof positions !== 'object' || Array.isArray(positions)) throw new ServiceError(400, '坐标格式错误');

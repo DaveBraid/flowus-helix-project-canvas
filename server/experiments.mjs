@@ -1,4 +1,4 @@
-import { stageNumbers } from './numbering.mjs';
+import { confirmNumbering, numberingChanges, reconcileNumbers, stageNumbers } from './numbering.mjs';
 import { createHash } from 'node:crypto';
 import { ServiceError, plain, alive, graphRecords } from './flowus.mjs';
 
@@ -241,7 +241,7 @@ export class Experiments {
   }
 
   async create(slug, input) {
-    if (!input || typeof input !== 'object' || Object.keys(input).some(key => !['title', 'sourceIds', 'requestId'].includes(key))) throw new ServiceError(400, '新增实验参数无效');
+    if (!input || typeof input !== 'object' || Object.keys(input).some(key => !['title', 'sourceIds', 'requestId', 'approval'].includes(key))) throw new ServiceError(400, '新增实验参数无效');
     const title = titleValue(input.title); const ids = sourceValues(input.sourceIds);
     if (typeof input.requestId !== 'string' || !/^[a-zA-Z0-9_-]{16,100}$/.test(input.requestId)) throw new ServiceError(400, '缺少有效的创建请求 ID');
     if (!uuid(this.templateId)) throw new ServiceError(503, '服务尚未配置实验记录模板');
@@ -268,8 +268,12 @@ export class Experiments {
         const graph = await this.projects.load(slug, { forCreate: true });
         const pendingId = 'pending:' + input.requestId;
         const edges = validateSources(graph, ids, pendingId);
-        // 先校验新关系和预计编号，再读取模板及来源正文。
-        const number = stageNumbers({ ...graph, nodes: [...graph.nodes, { id: pendingId, createdTime: new Date().toISOString() }], edges }).get(pendingId);
+        // 预览早于模板复制；待建页面按最新创建排在已有记录之后。
+        const numbers = stageNumbers({ ...graph, nodes: [...graph.nodes, { id: pendingId, createdTime: '\uffff' }], edges });
+        const renames = numberingChanges(graph, numbers);
+        const operation = ['create', input.requestId, title, ids];
+        confirmNumbering(graph, renames, operation, input.approval);
+        const number = numbers.get(pendingId);
         const db = graph.databaseSchema;
         const budget = { count: 0 };
         const quotes = [];
@@ -289,6 +293,8 @@ export class Experiments {
         if (template.children.length + quotes.length > 100) throw new ServiceError(413, '模板与来源引用合计超过 100 个顶层块，未创建实验');
         const properties = { [titleField(db)]: { type: 'title', title: [richText(`${number}. ${title}`)] }, 来源实验: { type: 'relation', relation: ids.map(id => ({ id })) } };
         if (db.properties?.状态?.select?.options?.some(option => option.name === '计划中')) properties.状态 = { type: 'select', select: { name: '计划中' } };
+        if (renames.length) confirmNumbering(await this.projects.load(slug, { forCreate: true }), renames, operation, input.approval);
+        entry.renames = renames;
         entry.graph = graph;
         entry.projectId = graph.project.id; entry.databaseId = graph.databaseId;
         if (Buffer.byteLength(JSON.stringify({ properties, children: [...template.children, ...quotes] })) > 1024 * 1024) {
@@ -302,6 +308,7 @@ export class Experiments {
       if (entry.attempted) {
         const latest = await this.projects.load(slug, { forCreate: true });
         if (latest.project.id !== entry.projectId || latest.databaseId !== entry.databaseId) throw new ServiceError(409, '项目或实验表已变化，禁止重放原创建请求');
+        stageNumbers(latest);
         validateSources(latest, ids);
         copies = latest.pendingCopies ?? [];
         delete entry.graph; // 未确认重试不复用旧图，交由完整协调确认。
@@ -313,16 +320,16 @@ export class Experiments {
         const props = data.properties;
         // 有新的来源时让创建后的常规刷新同时确认下级链接。
         if (entry.graph && !(entry.graph.syncChildren && ids.length) && !entry.graph.missingRelations && alive(data) && data.parent?.database_id === entry.databaseId && data.created_time && pageRevision(data)
-          && Object.values(props || {}).some(p => p.type === 'title') && Array.isArray(props?.来源实验?.relation) && !props.来源实验.has_more) {
+          && Object.values(props || {}).some(p => p.type === 'title') && Array.isArray(props?.来源实验?.relation) && !props.来源实验.has_more && !props.来源实验.next_cursor) {
           const node = graphRecords([data]).nodes[0];
           const expectedSources = [...node.sourceIds].sort();
-          const patch = { projectId: entry.projectId, databaseId: entry.databaseId, legacyNumbering: entry.graph.legacyNumbering, nodes: [...entry.graph.nodes, node],
+          const patch = { projectId: entry.projectId, databaseId: entry.databaseId, nodes: [...entry.graph.nodes, node],
             edges: [...entry.graph.edges, ...ids.map(source => ({ id: `${source}:${data.id}`, source, target: data.id }))], missingRelations: 0 };
           const numbers = stageNumbers(patch);
           if (JSON.stringify(expectedSources) === JSON.stringify(ids) && patch.nodes.every(n => n.title.startsWith(`${numbers.get(n.id)}. `) && n.number === numbers.get(n.id))) entry.result.graphPatch = patch;
         }
         delete entry.graph; delete entry.plan;
-        this.projects.invalidate(slug); return entry.result;
+        this.projects.invalidate(slug);
       } catch (error) {
         this.projects.invalidate(slug);
         const message = entry.copyId
@@ -330,29 +337,42 @@ export class Experiments {
           : '模板复制尚未确认。' + (error instanceof ServiceError ? error.message : '请保留此窗口重试核对。');
         throw new ServiceError(503, message, { retrySameRequest: true, requestId: input.requestId });
       }
+      if (entry.renames.length) await this.finishRenumbering(slug, entry.result, entry.renames);
+      delete entry.renames;
+      return entry.result;
     }).catch(error => { if (!entry.attempted && this.creates.get(key) === entry) this.creates.delete(key); throw error; });
   }
+  /** 已提交的创建或关系变更不能因后续协调失败而被当成未提交。 */
+  async finishRenumbering(slug, result, changes) {
+    try { await reconcileNumbers(this.projects, slug, { allowedChanges: changes }); }
+    catch (error) { Object.assign(result, { needsReconcile: true, warning: error.message }); }
+    return result;
+  }
+
   async update(slug, id, input) {
     if (!uuid(id)) throw new ServiceError(404, '实验不存在');
-    if (!input || typeof input !== 'object' || Object.keys(input).some(key => !['title', 'sourceIds', 'status', 'revision'].includes(key)) || !['title', 'sourceIds', 'status'].some(key => Object.hasOwn(input, key))) throw new ServiceError(400, '实验修改参数无效');
+    if (!input || typeof input !== 'object' || Object.keys(input).some(key => !['title', 'sourceIds', 'status', 'revision', 'approval'].includes(key)) || !['title', 'sourceIds', 'status'].some(key => Object.hasOwn(input, key))) throw new ServiceError(400, '实验修改参数无效');
     if (typeof input.revision !== 'string' || !input.revision || input.revision.length > 200) throw new ServiceError(409, '缺少实验页面版本，请刷新重试');
     return this.projects.withMutation(slug, async () => {
       const graph = await this.projects.load(slug); const node = graph.nodes.find(node => node.id === id);
       if (!node) throw new ServiceError(404, '实验不属于当前项目或已归档');
+      stageNumbers(graph);
+      const changesGraph = Object.hasOwn(input, 'sourceIds') || Object.hasOwn(input, 'title');
+      const ids = Object.hasOwn(input, 'sourceIds') ? sourceValues(input.sourceIds) : null;
+      const title = Object.hasOwn(input, 'title') ? titleValue(input.title) : null;
+      const numbers = changesGraph ? stageNumbers({ ...graph, edges: ids ? validateSources(graph, ids, id) : graph.edges }) : null;
+      const renames = changesGraph ? numberingChanges(graph, numbers, title ? new Map([[id, title]]) : undefined) : [];
+      if (changesGraph) confirmNumbering(graph, renames, ['update', id, ids, title, input.status, input.revision], input.approval);
       const api = this.projects.api; const { data: current, etag } = await api.request('GET', `/pages/${id}`);
       if (!alive(current) || current.parent?.database_id !== graph.databaseId) throw new ServiceError(404, '实验不属于当前实验表');
       if (!etag || etag !== input.revision) throw new ServiceError(409, '实验已被其他窗口修改，请刷新重试');
       const { data: db } = await api.request('GET', `/databases/${graph.databaseId}`); const properties = {};
-      if (Object.hasOwn(input, 'title')) properties[titleField(db)] = { type: 'title', title: [richText(titleValue(input.title))] };
+      if (title) properties[titleField(db)] = { type: 'title', title: [richText(renames.find(change => change.id === id)?.newTitle ?? node.title)] };
       if (Object.hasOwn(input, 'status')) {
         if (typeof input.status !== 'string' || !db.properties?.状态?.select?.options?.some(option => option.name === input.status)) throw new ServiceError(400, '状态不在当前实验表选项中');
         properties.状态 = { type: 'select', select: { name: input.status } };
       }
-      if (Object.hasOwn(input, 'sourceIds')) {
-        if (node.sourceIds.some(source => !graph.nodes.some(n => n.id === source))) throw new ServiceError(409, '现有来源含表外引用，请在 FlowUs 中处理，未清除原关系');
-        const ids = sourceValues(input.sourceIds);
-        const edges = validateSources(graph, ids, id);
-        if (!graph.legacyNumbering) stageNumbers({ ...graph, edges });
+      if (ids) {
         for (const sourceId of ids) {
           const { data: source } = await api.request('GET', `/pages/${sourceId}`);
           if (!alive(source) || source.parent?.database_id !== graph.databaseId) throw new ServiceError(409, '来源已移出当前实验表，未保存');
@@ -361,7 +381,54 @@ export class Experiments {
       }
       const { data, etag: updated } = await api.request('PATCH', `/pages/${id}`, { properties }, etag);
       this.projects.invalidate(slug);
-      return { nodeId: id, revision: updated || pageRevision(data) };
+      const result = { nodeId: id, revision: updated || pageRevision(data) };
+      return changesGraph && renames.length ? this.finishRenumbering(slug, result, renames) : result;
+    });
+  }
+
+  /** 在 FlowUs 手动删除前，批量重绑该节点的所有直接下游，留空表示新起点。 */
+  async rebindBeforeDelete(slug, target, input) {
+    const { bindings, approval } = input ?? {};
+    if (!uuid(target) || !Array.isArray(bindings) || !bindings.length) throw new ServiceError(400, '缺少删除目标或下游实验');
+    return this.projects.withMutation(slug, async () => {
+      const graph = await this.projects.load(slug);
+      stageNumbers(graph);
+      const known = new Set(graph.nodes.map(node => node.id));
+      if (!known.has(target)) throw new ServiceError(404, '目标实验不存在');
+      const downstream = new Set(graph.edges.filter(edge => edge.source === target).map(edge => edge.target));
+      const byId = new Map();
+      for (const binding of bindings) {
+        if (!binding || !downstream.has(binding.id) || byId.has(binding.id) || typeof binding.revision !== 'string') throw new ServiceError(409, '直接下游已变化，请刷新');
+        const ids = sourceValues(binding.sourceIds);
+        if (ids.some(id => id === target || id === binding.id || !known.has(id))) throw new ServiceError(400, '请选择同表内其他可用来源');
+        byId.set(binding.id, { ids, revision: binding.revision });
+      }
+      if (byId.size !== downstream.size) throw new ServiceError(409, '直接下游清单不完整，请刷新');
+      const edges = graph.edges.filter(edge => !byId.has(edge.target));
+      for (const [id, { ids }] of byId) edges.push(...ids.map(source => ({ source, target: id })));
+      const numbers = stageNumbers({ ...graph, edges });
+      const renames = numberingChanges(graph, numbers);
+      confirmNumbering(graph, renames, ['rebind', target, [...byId].sort(([a], [b]) => a.localeCompare(b))], approval);
+
+      // 先检查所有待写页的版本，再按新图的拓扑顺序修改关系。
+      const api = this.projects.api;
+      for (const [id, binding] of byId) {
+        const { data, etag } = await api.request('GET', `/pages/${id}`);
+        if (!etag || etag !== binding.revision || !alive(data) || data.parent?.database_id !== graph.databaseId || data.properties?.来源实验?.type !== 'relation') throw new ServiceError(409, '下游实验已变化，未提交，请刷新');
+      }
+      let applied = 0;
+      try {
+        for (const id of numbers.keys()) {
+          const binding = byId.get(id);
+          if (!binding) continue;
+          await api.request('PATCH', `/pages/${id}`, { properties: { 来源实验: { type: 'relation', relation: binding.ids.map(id => ({ id })) } } }, binding.revision);
+          applied++;
+        }
+      } catch (error) {
+        if (applied) throw new ServiceError(503, `已重绑 ${applied} 条，剩余操作未确认，请刷新核对后再删除`);
+        throw error;
+      } finally { this.projects.invalidate(slug); }
+      return this.finishRenumbering(slug, { applied }, renames);
     });
   }
 }

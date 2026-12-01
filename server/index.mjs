@@ -77,13 +77,20 @@ export function createApp({ auth, projects, origin, internalToken = '', actions 
         const reconcile = path.match(/^\/api\/projects\/([^/]+)\/reconcile$/);
         if (reconcile && req.method === 'POST') {
           const slug = decodeURIComponent(reconcile[1]);
-          return send(res, 200, await projects.withMutation(slug, () => reconcileNumbers(projects, slug)));
+          const body = await jsonBody(req);
+          if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ServiceError(400, '改号确认参数无效');
+          const { approval } = body;
+          return send(res, 200, await projects.withMutation(slug, () => reconcileNumbers(projects, slug, { approval })));
         }
         const prepare = path.match(/^\/api\/projects\/([^/]+)\/prepare-create$/);
         if (prepare && req.method === 'POST') {
           await projects.resolve(decodeURIComponent(prepare[1])); // 只预热有效项目；模板内容不返回浏览器。
           await projects.experiments.template();
           return send(res, 200, { ready: true });
+        }
+        const rebind = path.match(/^\/api\/projects\/([^/]+)\/experiments\/([^/]+)\/rebind$/);
+        if (rebind && req.method === 'POST') {
+          return send(res, 200, await projects.experiments.rebindBeforeDelete(decodeURIComponent(rebind[1]), decodeURIComponent(rebind[2]), await jsonBody(req)));
         }
         const experiment = path.match(/^\/api\/projects\/([^/]+)\/experiments(?:\/([^/]+))?$/);
         if (experiment) {

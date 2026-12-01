@@ -8,6 +8,9 @@ const numberCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'ba
 export function compareExperiments(a, b) {
   const left = String(a.number ?? '').trim(), right = String(b.number ?? '').trim();
   if (!left !== !right) return left ? -1 : 1;
+  const leftPrefix = /^[A-Z]+(?=\d)/.exec(left)?.[0];
+  const rightPrefix = /^[A-Z]+(?=\d)/.exec(right)?.[0];
+  if (leftPrefix && rightPrefix && leftPrefix.length !== rightPrefix.length) return leftPrefix.length - rightPrefix.length;
   return numberCollator.compare(left, right) || String(a.id).localeCompare(String(b.id));
 }
 
@@ -52,26 +55,84 @@ export async function arrange(graph) {
     if (!incoming.get(target)) queue.push(target);
   }
   if (queue.length === sorted.length) {
-    // 独立实验单独成行，不挤偏有来源关系的主图中线。
-    const connected = new Set(edges.flatMap(e => [e.source, e.target]));
-    const groups = new Map();
-    for (const node of sorted.filter(n => connected.has(n.id))) {
-      const rank = depth.get(node.id); groups.set(rank, [...groups.get(rank) || [], node]);
+    const byId = new Map(sorted.map(node => [node.id, node]));
+    const neighbors = new Map(sorted.map(node => [node.id, []]));
+    const targets = new Set();
+    for (const { source, target } of edges) {
+      neighbors.get(source).push(target);
+      neighbors.get(target).push(source);
+      targets.add(target);
     }
-    // 跨层连线需要穿过中间列的行间通道，按数量增加留白。
+    const roots = sorted.filter(node => !targets.has(node.id)).sort((a, b) =>
+      (a.createdTime || '').localeCompare(b.createdTime || '') || a.id.localeCompare(b.id));
+    // 从最早起点遍历无向连接。孤立起点与其它连通分量使用相同的块规则。
+    const seen = new Set();
+    const positions = {};
     const skips = edges.filter(e => depth.get(e.target) - depth.get(e.source) > 1).length;
     const rowGap = 48 + Math.min(64, skips * 6), columnGap = 96 + Math.min(144, skips * 12);
-    const positions = {}; let bottom = -HEIGHT - rowGap;
-    for (const [rank, nodes] of groups) {
-      nodes.forEach((node,i) => { positions[node.id] = { x: 12 + rank * (WIDTH + columnGap), y: (i - (nodes.length - 1) / 2) * (HEIGHT + rowGap) }; bottom = Math.max(bottom, positions[node.id].y); });
+    let bottom;
+    for (const root of roots) {
+      if (seen.has(root.id)) continue;
+      seen.add(root.id);
+      const component = [root.id];
+      const layers = new Map();
+      for (const id of component) {
+        const rank = depth.get(id);
+        if (!layers.has(rank)) layers.set(rank, []);
+        layers.get(rank).push(byId.get(id));
+        for (const next of neighbors.get(id)) {
+          if (!seen.has(next)) { seen.add(next); component.push(next); }
+        }
+      }
+      const radius = (Math.max(...[...layers.values()].map(layer => layer.length)) - 1) * (HEIGHT + rowGap) / 2;
+      const center = bottom === undefined ? 0 : bottom + HEIGHT + 2 * rowGap + radius;
+      for (const [rank, layer] of layers) {
+        layer.sort(compareExperiments).forEach((node, i) => {
+          positions[node.id] = { x: 12 + rank * (WIDTH + columnGap), y: center + (i - (layer.length - 1) / 2) * (HEIGHT + rowGap) };
+        });
+      }
+      bottom = center + radius;
     }
-    for (const node of sorted.filter(n => !connected.has(n.id))) { bottom += HEIGHT + rowGap; positions[node.id] = { x: 12, y: bottom }; }
     return positions;
   }
   elkPromise ||= import('elkjs/lib/elk.bundled.js').then(module => new module.default());
   const result = await (await elkPromise).layout({id:'root',layoutOptions:{'elk.algorithm':'layered','elk.direction':'RIGHT','elk.spacing.nodeNode':'48','elk.layered.spacing.nodeNodeBetweenLayers':'96'},children:sorted.map(n=>({id:n.id,width:WIDTH,height:HEIGHT})),edges:edges.map(e=>({id:e.id,sources:[e.source],targets:[e.target]}))});
   const raw = Object.fromEntries((result.children || []).map(n => [n.id,{x:n.x,y:n.y}]));
   return orderSavedPositions(graph, raw); // 循环不强行伪造拓扑方向。
+}
+
+/** 只在缺少坐标的节点均为孤立起点时追加到底部，保留其余坐标。 */
+export function appendIndependentPositions(graph, positions) {
+  const missing = graph.nodes.filter(node => !positions[node.id]);
+  if (!missing.length || !Object.keys(positions).length) return null;
+  const connected = new Set(graph.edges.flatMap(edge => [edge.source, edge.target]));
+  if (missing.some(node => connected.has(node.id) || node.sourceIds?.length)) return null;
+  const result = { ...positions };
+  let y = Math.max(...Object.values(positions).map(point => point.y));
+  const x = Math.min(...Object.values(positions).map(point => point.x));
+  for (const node of missing.sort(compareExperiments)) {
+    y += HEIGHT + 96; // 与旧图留出比普通行距更大的垂直空白。
+    result[node.id] = { x, y };
+  }
+  return result;
+}
+
+/** 首次展示时生成布局；随后只补新节点的坐标，显式自动排列另走全图布局。 */
+export async function displayPositions(graph, known) {
+  const appended = appendIndependentPositions(graph, known);
+  if (appended) return appended;
+  const missing = graph.nodes.filter(node => !known[node.id]);
+  if (!missing.length) return known;
+  const automatic = await arrange(graph);
+  if (!Object.keys(known).length) return automatic;
+  const result = { ...known };
+  for (const { id } of missing.sort(compareExperiments)) {
+    const { x, y: proposedY } = automatic[id];
+    let y = proposedY;
+    while (Object.values(result).some(point => Math.abs(point.x - x) < WIDTH && Math.abs(point.y - y) < HEIGHT + 48)) y += HEIGHT + 48;
+    result[id] = { x, y };
+  }
+  return result;
 }
 
 /** 用水平切线连接途经点；输入通道点，输出平滑三次曲线及真实曲线采样。 */
