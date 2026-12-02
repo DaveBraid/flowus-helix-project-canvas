@@ -1,7 +1,8 @@
 let elkPromise;
 export const WIDTH = 248;
 export const HEIGHT = 128;
-export const SERPENTINE_ROW_MAX = 5;
+const SERPENTINE_MIN_LENGTH = 4;
+const SERPENTINE_ROW_MAX = 4;
 
 const numberCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
@@ -46,28 +47,33 @@ export function lineageFocus(id, edges) {
   return { nodes, links };
 }
 
-/** 收缩无分叉、无合流的长链，保留每个节点在块内的列和行。 */
-function linearBlocks(component, byId, parents, outgoing, maxPerRow) {
-  const linear = id => parents.get(id).length <= 1 && outgoing.get(id).length <= 1;
+/** 收缩连续单链，允许尾端分叉，合流点始终独立排布。 */
+function linearBlocks(component, byId, parents, outgoing) {
+  const continuable = id => parents.get(id).length <= 1 && outgoing.get(id).length === 1;
   const owners = new Map();
   const blocks = [];
   for (const id of component) {
     const [parent] = parents.get(id);
-    if (!linear(id) || (parent && linear(parent))) continue;
+    if (parents.get(id).length > 1 || (parent && continuable(parent))) continue;
     const chain = [];
-    for (let next = id; next && linear(next); [next] = outgoing.get(next)) chain.push(next);
-    if (chain.length <= maxPerRow) continue;
-    let rows = Math.ceil(chain.length / maxPerRow);
+    for (let current = id; ; ) {
+      chain.push(current);
+      const [next] = outgoing.get(current);
+      if (!continuable(current) || parents.get(next).length > 1) break;
+      current = next;
+    }
+    if (chain.length < SERPENTINE_MIN_LENGTH) continue;
+    let rows = Math.max(2, Math.ceil(chain.length / SERPENTINE_ROW_MAX));
     if (outgoing.get(chain.at(-1)).length && rows % 2 === 0) rows++; // 有后续的长链从右侧接出。
     const cols = Math.ceil(chain.length / rows);
     const cells = [];
-    for (let row = 0, index = 0; row < rows; row++) {
+    for (let row = 0, index = 0, cursor = 0; row < rows; row++) {
       const count = Math.floor(chain.length / rows) + Number(row < chain.length % rows);
+      const direction = row % 2 ? -1 : 1;
       for (let slot = 0; slot < count; slot++) {
-        // 短行也对齐两侧转弯列；行尾与下一行开头共享同一列。
-        const offset = count === 1 ? cols - 1 : Math.round(slot * (cols - 1) / (count - 1));
-        cells.push({ id: chain[index++], row, col: row % 2 ? cols - 1 - offset : offset });
+        cells.push({ id: chain[index++], row, col: cursor + slot * direction });
       }
+      cursor += (count - 1) * direction; // 下一行紧接上一行末尾，拐点垂直对齐。
     }
     const block = { head: byId.get(id), cells, cols, rows };
     blocks.push(block);
@@ -117,7 +123,7 @@ function placeBlocks({ blocks, owners }, queue, parents, rowStep, colStep) {
 }
 
 /** 对 DAG 按最长来源深度分层，长链按矩形块折行，循环图退回 ELK。 */
-export async function arrange(graph, maxPerRow = SERPENTINE_ROW_MAX) {
+export async function arrange(graph) {
   const sorted = [...graph.nodes].sort(compareExperiments);
   const ids = new Set(sorted.map(n => n.id));
   const edges = [...graph.edges].filter(e => ids.has(e.source) && ids.has(e.target)).sort((a,b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target));
@@ -160,7 +166,7 @@ export async function arrange(graph, maxPerRow = SERPENTINE_ROW_MAX) {
           if (!seen.has(next)) { seen.add(next); component.push(next); }
         }
       }
-      const folded = linearBlocks(component, byId, parents, outgoing, maxPerRow);
+      const folded = linearBlocks(component, byId, parents, outgoing);
       if (folded) {
         const local = placeBlocks(folded, queue, parents, HEIGHT + rowGap, WIDTH + columnGap);
         const rows = Object.values(local).map(point => point.y);

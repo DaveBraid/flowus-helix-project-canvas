@@ -118,32 +118,48 @@ function chain(prefix, length) {
 }
 
 test('末端长链均匀折成偶数行，交替左右并在同行末端向下', async () => {
-  const { ids, pairs } = chain('a', 10);
+  const { ids, pairs } = chain('a', 8);
   const positions = await arrange(graph(ids, pairs));
   const rows = ids.map(id => positions[id]);
-  assert.deepEqual(rows.map(point => point.y - rows[0].y), [...Array(5).fill(0), ...Array(5).fill(HEIGHT + 48)]);
-  assert.equal(rows[4].x, rows[5].x);
-  assert.equal(rows[0].x, rows[9].x);
-  assert.ok(rows[4].x > rows[0].x && rows[5].x > rows[9].x);
+  assert.deepEqual(rows.map(point => point.y - rows[0].y), [...Array(4).fill(0), ...Array(4).fill(HEIGHT + 48)]);
+  assert.equal(rows[3].x, rows[4].x);
+  assert.equal(rows[0].x, rows[7].x);
+  assert.ok(rows[3].x > rows[0].x && rows[4].x > rows[7].x);
 });
 
-test('有下游的长链至少分三行，末节点从块最右侧自然接出', async () => {
-  for (const length of [6, 10, 11, 16, 24]) {
+for (const [length, sizes] of [[12, [4, 4, 4]], [11, [4, 4, 3]], [10, [4, 3, 3]], [7, [3, 2, 2]], [4, [2, 1, 1]]]) {
+  test(`分叉尾点纳入 ${sizes.join('+')}，行内连续、拐点垂直，奇数行向右接出`, async () => {
     const { ids, pairs } = chain('a', length);
-    const g = graph([...ids, 'fork', 'b', 'c'], [...pairs, [ids.at(-1), 'fork'], ['fork', 'b'], ['fork', 'c']]);
+    const fork = ids.at(-1);
+    const g = graph([...ids, 'b', 'c'], [...pairs, [fork, 'b'], [fork, 'c']]);
     const positions = await arrange(g);
     const rows = Map.groupBy(ids.map(id => positions[id]), point => point.y);
     assert.equal(rows.size % 2, 1);
-    const sizes = [...rows.values()].map(row => row.length);
-    assert.ok(Math.max(...sizes) <= 5 && Math.max(...sizes) - Math.min(...sizes) <= 1);
-    assert.equal(positions[ids.at(-1)].x, Math.max(...ids.map(id => positions[id].x)));
-    assert.equal(positions[ids.at(-1)].y, positions.fork.y);
-    assert.ok(positions.fork.x > positions[ids.at(-1)].x && positions.b.y < positions.c.y);
-  }
-});
+    assert.deepEqual([...rows.values()].map(row => row.length), sizes);
+    const colStep = WIDTH + 96;
+    assert.ok(ids.every(id => positions[id].x >= positions.a1.x && positions[id].x < positions.a1.x + Math.max(...sizes) * colStep));
+    for (let i = 1; i < length; i++) {
+      const source = { id: ids[i - 1], position: positions[ids[i - 1]] }, target = { id: ids[i], position: positions[ids[i]] };
+      const { x: sx, y: sy } = source.position, { x: tx, y: ty } = target.position;
+      const handles = edgeHandles(source, target);
+      if (sy === ty) {
+        assert.equal(Math.abs(tx - sx), colStep);
+      } else {
+        assert.equal(tx, sx);
+        assert.equal(ty - sy, HEIGHT + 48);
+        assert.deepEqual(handles, { sourceHandle: 'bottom', targetHandle: 'top' });
+      }
+    }
+    for (const child of ['b', 'c']) {
+      assert.equal(positions[child].x, positions.a1.x + Math.max(...sizes) * colStep);
+      assert.deepEqual(edgeHandles({ position: positions[fork] }, { position: positions[child] }), { sourceHandle: 'right', targetHandle: 'left' });
+    }
+    assert.ok(positions.b.y < positions[fork].y && positions[fork].y < positions.c.y);
+  });
+}
 
 test('长链块、平行短链、多起点合流与独立分量同时排列，卡片与连线无碰撞', async () => {
-  const a = chain('a', 12), b = chain('b', 4), c = chain('c', 6);
+  const a = chain('a', 12), b = chain('b', 3), c = chain('c', 6);
   const ids = ['root', ...a.ids, ...b.ids, ...c.ids, 'join', 'end', 'isolated'];
   const g = graph(ids, [
     ['root', a.ids[0]], ['root', b.ids[0]], ...a.pairs, ...b.pairs, ...c.pairs,
@@ -172,7 +188,7 @@ test('长链块、平行短链、多起点合流与独立分量同时排列，�
 });
 
 test('四边连接按实际坐标随位置变化，恢复保存的蛇形坐标后锚点与路径一致', async () => {
-  const { ids, pairs } = chain('a', 10);
+  const { ids, pairs } = chain('a', 8);
   const g = graph(ids, pairs);
   const positions = await arrange(g);
   const restored = await displayPositions(g, JSON.parse(JSON.stringify(positions)));
@@ -185,15 +201,21 @@ test('四边连接按实际坐标随位置变化，恢复保存的蛇形坐标�
   }
   const before = routes(positions);
   assert.deepEqual(routes(restored), before);
-  assert.deepEqual(before.map(edge => edge.sourceHandle), ['right', 'right', 'right', 'right', 'bottom', 'left', 'left', 'left', 'left']);
+  assert.deepEqual(before.map(edge => edge.sourceHandle), ['right', 'right', 'right', 'bottom', 'left', 'left', 'left']);
   const a = { position: { x: 0, y: 0 } }, b = { position: { x: 40, y: -250 } };
   assert.deepEqual(edgeHandles(a, b), { sourceHandle: 'top', targetHandle: 'bottom' });
   b.position = { x: -440, y: 40 };
   assert.deepEqual(edgeHandles(a, b), { sourceHandle: 'left', targetHandle: 'right' });
 });
 
-test('不超过五张的短链保持原有水平坐标', async () => {
-  const { ids, pairs } = chain('a', 5);
-  const points = await arrange(graph(ids, pairs));
-  assert.deepEqual(ids.map(id => points[id]), ids.map((_, i) => ({ x: 12 + i * (WIDTH + 96), y: 0 })));
+test('三张不折行，四张在没有下游时折成两行', async () => {
+  const short = chain('a', 3);
+  const unchanged = await arrange(graph(short.ids, short.pairs));
+  assert.deepEqual(short.ids.map(id => unchanged[id]), short.ids.map((_, i) => ({ x: 12 + i * (WIDTH + 96), y: 0 })));
+  const four = chain('a', 4);
+  const folded = await arrange(graph(four.ids, four.pairs));
+  assert.equal(folded.a1.y, folded.a2.y);
+  assert.equal(folded.a3.y, folded.a4.y);
+  assert.equal(folded.a3.x, folded.a2.x);
+  assert.equal(folded.a3.y - folded.a2.y, HEIGHT + 48);
 });
