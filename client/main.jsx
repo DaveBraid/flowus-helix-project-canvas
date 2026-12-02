@@ -6,7 +6,7 @@ import { Plus, GitBranch, Trash2, Palette, X, ZoomIn, ZoomOut, Scan, Network, Re
 import '@xyflow/react/dist/style.css';
 import './style.css';
 
-import { WIDTH, HEIGHT, displayPositions, lineageFocus, edgeRoute, canvasBounds } from './graph.mjs';
+import { WIDTH, HEIGHT, displayPositions, lineageFocus, edgeHandles, routeBetween, canvasBounds } from './graph.mjs';
 import { arrange } from './graph.mjs';
 import ExperimentEditor, { NumberingReview } from './ExperimentEditor.jsx';
 import { readSnapshot, writeSnapshot, clearSnapshots } from './snapshot.mjs';
@@ -39,16 +39,16 @@ function statusAppearance(status = '') {
   return { Icon: Circle, tone: 'idea' };
 }
 
-/** 复现原 Helix 三次贝塞尔曲线；输入端点，输出无文字的只读有向连线。 */
-function HelixEdge({ sourceX, sourceY, targetX, targetY, source, target, data }) {
+/** 绘制按当前节点坐标计算的有向连线。 */
+function HelixEdge({ data }) {
   const markerId = `helix-arrow-${useId().replace(/:/g, '')}`;
-  const { path } = edgeRoute({sourceX, sourceY, targetX, targetY, source, target}, data?.nodes || [], data?.lane || 0);
   return <g opacity={data?.dimmed ? 0.12 : 1}>
     <defs><marker id={markerId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--relation-inherit)"/></marker></defs>
-    <BaseEdge path={path} markerEnd={`url(#${markerId})`} style={{ stroke: 'var(--relation-inherit)', strokeWidth: 2.2 }} interactionWidth={12}/>
+    <BaseEdge path={data.path} markerEnd={`url(#${markerId})`} style={{ stroke: 'var(--relation-inherit)', strokeWidth: 2.2 }} interactionWidth={12}/>
   </g>;
 }
 const edgeTypes = { helix: HelixEdge };
+const NODE_SIDES = [Position.Top, Position.Right, Position.Bottom, Position.Left];
 
 /** 请求同源接口；输入路径与请求选项，输出 JSON，失败保留 HTTP 状态。 */
 async function request(path, options = {}) {
@@ -67,7 +67,7 @@ const ExperimentNode = memo(function ExperimentNode({ id, data, selected }) {
   const stageLabel = stage ? `分支 ${branchOrStage} ｜ 阶段 ${stage}` : `阶段 ${branchOrStage || '—'}`;
   const title = data.number ? data.title.replace(new RegExp(`^${data.number.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[.]?\\s+`), '') : data.title;
   return <article className={`experiment ${selected ? 'selected' : ''} ${data.dimmed ? 'lineage-dimmed' : ''}`}>
-    <Handle type="target" position={Position.Left} isConnectable={false}/>
+    {NODE_SIDES.map(side => <Handle key={`target-${side}`} id={side} type="target" position={side} isConnectable={false}/>)}
     <div className="node-meta"><span className="number" title={stageLabel}>{stageLabel}</span><Hint label="修改实验状态"><button type="button" className={`status nodrag nopan is-${tone}`} disabled={data.readOnly} aria-label={`修改 ${data.title} 的状态`} onClick={event => { event.stopPropagation(); data.onAction({ type: 'status', nodeId: id, anchor: event.currentTarget.getBoundingClientRect() }); }}><Icon size={12} aria-hidden="true"/><span>{data.status || '未设置状态'}</span></button></Hint></div>
     <a className="node-title nodrag nopan" href={data.url} target="_top" title="在 FlowUs 中打开">{title || '未命名实验'}</a>
     <div className="node-project">{data.projectTitle}</div>
@@ -82,7 +82,7 @@ const ExperimentNode = memo(function ExperimentNode({ id, data, selected }) {
         onClick={event => { event.stopPropagation(); if (suppressClick.current) { suppressClick.current = false; return; } data.onAction({ type: 'connect', sourceId: id }); }}><GitBranch size={13}/><span>连接</span></button></Hint>
       <Hint label="查看影响并前往 FlowUs 删除"><button type="button" disabled={data.readOnly} className="node-delete" aria-label={`删除实验 ${data.title}`} onClick={event => { event.stopPropagation(); data.onAction({ type: 'delete', nodeId: id }); }}><Trash2 size={13}/><span>删除</span></button></Hint>
     </div>
-    <Handle type="source" position={Position.Right} isConnectable={false}/>
+    {NODE_SIDES.map(side => <Handle key={`source-${side}`} id={side} type="source" position={side} isConnectable={false}/>)}
   </article>;
 });
 const nodeTypes = { experiment: ExperimentNode };
@@ -414,7 +414,15 @@ function Canvas({ session, slug, onExpired, colorScheme }) {
   const focus = useMemo(() => hovered && !editor && !connectionPreview ? lineageFocus(hovered, edges) : null, [hovered, edges, editor, connectionPreview]);
   const readOnly = busy || Boolean(conflictRef.current || layoutWarningRef.current);
   const displayNodes = useMemo(() => nodes.map(node => ({ ...node, data: { ...node.data, dimmed: Boolean(focus && !focus.nodes.has(node.id)), onAction: openEditor, onConnectionPreview: previewConnection, readOnly } })), [nodes, focus, readOnly, openEditor, previewConnection]);
-  const displayEdges = useMemo(() => edges.map((edge, lane) => ({ ...edge, data: { nodes, lane, dimmed: Boolean(focus && !focus.links.has(edge.id)) } })), [edges, focus, nodes]);
+  const routedEdges = useMemo(() => {
+    const byId = new Map(nodes.map(node => [node.id, node]));
+    return edges.flatMap(edge => {
+      const source = byId.get(edge.source), target = byId.get(edge.target);
+      if (!source || !target) return [];
+      return [{ ...edge, ...edgeHandles(source, target), data: { path: routeBetween(source, target, nodes).path } }];
+    });
+  }, [edges, nodes]);
+  const displayEdges = useMemo(() => routedEdges.map(edge => ({ ...edge, data: { ...edge.data, dimmed: Boolean(focus && !focus.links.has(edge.id)) } })), [focus, routedEdges]);
   return <main className="canvas-shell" style={{ '--project-color': cardColor }}>
     <ReactFlow onNodeMouseEnter={(_, node) => setHovered(node.id)} onNodeMouseLeave={() => setHovered(null)} onPaneClick={() => setHovered(null)} nodes={displayNodes} edges={displayEdges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} colorMode={colorScheme} onNodesChange={changes => { const next = applyNodeChanges(changes, nodesRef.current); nodesRef.current = next; setNodes(next); }} onMoveStart={event => { if (event) { viewportTouchedRef.current = true; viewportReadyRef.current = true; } }} onMoveEnd={(_event, viewport) => { if (viewportReadyRef.current) writeViewport(graphRef.current?.project.id, viewport); }} nodesDraggable={false} nodesConnectable={false} edgesReconnectable={false} deleteKeyCode={null} minZoom={0.1} maxZoom={maxZoom} proOptions={{ hideAttribution: true }}>
       {connectionPreview && <ViewportPortal><svg className="connection-preview"><path d={(() => { const source = nodes.find(item => item.id === connectionPreview.sourceId), point = flow.screenToFlowPosition(connectionPreview.point); return source ? `M ${source.position.x + WIDTH} ${source.position.y + HEIGHT / 2} C ${source.position.x + WIDTH + 54} ${source.position.y + HEIGHT / 2}, ${point.x - 54} ${point.y}, ${point.x} ${point.y}` : ''; })()}/></svg></ViewportPortal>}

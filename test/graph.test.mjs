@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { arrange, lineageFocus, HEIGHT, WIDTH, edgeRoute } from '../client/graph.mjs';
+import { arrange, lineageFocus, HEIGHT, WIDTH, edgeRoute, edgeHandles, routeBetween, displayPositions } from '../client/graph.mjs';
 const graph = (ids, pairs) => ({ nodes: ids.map(id => ({ id })), edges: pairs.map(([source,target],i) => ({ id:String(i), source,target })) });
 test('主线聚焦仅包含上游，合并追溯全部来源，循环终止', () => {
  const g=graph(['a','b','c','d'],[['a','b'],['a','c'],['b','d'],['c','d']]);
@@ -110,4 +110,90 @@ test('连字符和旧号混排时保持自然顺序，两字母前缀排在 Z �
  const codes=['AA-1','Z-1','A-10','A2','A-1','A-2.1·1','M-1'];
  const nodes=codes.map((number,i)=>({id:String(i),number}));
  assert.deepEqual(nodes.sort(compareExperiments).map(n=>n.number),['A-1','A2','A-2.1·1','A-10','M-1','Z-1','AA-1']);
+});
+
+function chain(prefix, length) {
+  const ids = Array.from({ length }, (_, i) => `${prefix}${i + 1}`);
+  return { ids, pairs: ids.slice(1).map((id, i) => [ids[i], id]) };
+}
+
+test('末端长链均匀折成偶数行，交替左右并在同行末端向下', async () => {
+  const { ids, pairs } = chain('a', 10);
+  const positions = await arrange(graph(ids, pairs));
+  const rows = ids.map(id => positions[id]);
+  assert.deepEqual(rows.map(point => point.y - rows[0].y), [...Array(5).fill(0), ...Array(5).fill(HEIGHT + 48)]);
+  assert.equal(rows[4].x, rows[5].x);
+  assert.equal(rows[0].x, rows[9].x);
+  assert.ok(rows[4].x > rows[0].x && rows[5].x > rows[9].x);
+});
+
+test('有下游的长链至少分三行，末节点从块最右侧自然接出', async () => {
+  for (const length of [6, 10, 11, 16, 24]) {
+    const { ids, pairs } = chain('a', length);
+    const g = graph([...ids, 'fork', 'b', 'c'], [...pairs, [ids.at(-1), 'fork'], ['fork', 'b'], ['fork', 'c']]);
+    const positions = await arrange(g);
+    const rows = Map.groupBy(ids.map(id => positions[id]), point => point.y);
+    assert.equal(rows.size % 2, 1);
+    const sizes = [...rows.values()].map(row => row.length);
+    assert.ok(Math.max(...sizes) <= 5 && Math.max(...sizes) - Math.min(...sizes) <= 1);
+    assert.equal(positions[ids.at(-1)].x, Math.max(...ids.map(id => positions[id].x)));
+    assert.equal(positions[ids.at(-1)].y, positions.fork.y);
+    assert.ok(positions.fork.x > positions[ids.at(-1)].x && positions.b.y < positions.c.y);
+  }
+});
+
+test('长链块、平行短链、多起点合流与独立分量同时排列，卡片与连线无碰撞', async () => {
+  const a = chain('a', 12), b = chain('b', 4), c = chain('c', 6);
+  const ids = ['root', ...a.ids, ...b.ids, ...c.ids, 'join', 'end', 'isolated'];
+  const g = graph(ids, [
+    ['root', a.ids[0]], ['root', b.ids[0]], ...a.pairs, ...b.pairs, ...c.pairs,
+    [a.ids.at(-1), 'join'], [b.ids.at(-1), 'join'], [c.ids.at(-1), 'join'], ['join', 'end'],
+  ]);
+  g.nodes.find(node => node.id === 'isolated').createdTime = '2026-11-01';
+  g.nodes.find(node => node.id === 'root').createdTime = '2026-10-01';
+  const positions = await arrange(g);
+  assert.deepEqual(await arrange({ nodes: [...g.nodes].reverse(), edges: [...g.edges].reverse() }), positions);
+  assert.equal(positions.root.x, positions.c1.x);
+  assert.equal(positions.root.x, positions.isolated.x);
+  assert.ok(ids.slice(0, -1).every(id => positions[id].y + HEIGHT + 48 < positions.isolated.y));
+  assert.ok([a, b, c].every(line => positions[line.ids.at(-1)].x + WIDTH < positions.join.x));
+  const nodes = g.nodes.map(node => ({ ...node, position: positions[node.id] }));
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  for (const node of nodes) for (const other of nodes) {
+    assert.ok(node === other || Math.abs(node.position.x - other.position.x) >= WIDTH || Math.abs(node.position.y - other.position.y) >= HEIGHT);
+  }
+  for (const { source, target } of g.edges) {
+    const samples = routeBetween(byId.get(source), byId.get(target), nodes).samples;
+    for (const { id, position: p } of nodes) {
+      if (id === source || id === target) continue;
+      assert.ok(!samples.some(q => q.x > p.x && q.x < p.x + WIDTH && q.y > p.y && q.y < p.y + HEIGHT), `${source} → ${target} 穿过 ${id}`);
+    }
+  }
+});
+
+test('四边连接按实际坐标随位置变化，恢复保存的蛇形坐标后锚点与路径一致', async () => {
+  const { ids, pairs } = chain('a', 10);
+  const g = graph(ids, pairs);
+  const positions = await arrange(g);
+  const restored = await displayPositions(g, JSON.parse(JSON.stringify(positions)));
+  function routes(points) {
+    const nodes = ids.map(id => ({ id, position: points[id] }));
+    return nodes.slice(1).map((target, i) => {
+      const source = nodes[i];
+      return { ...edgeHandles(source, target), path: routeBetween(source, target, nodes).path };
+    });
+  }
+  const before = routes(positions);
+  assert.deepEqual(routes(restored), before);
+  assert.deepEqual(before.map(edge => edge.sourceHandle), ['right', 'right', 'right', 'right', 'bottom', 'left', 'left', 'left', 'left']);
+  const a = { position: { x: 0, y: 0 } }, b = { position: { x: 40, y: -250 } };
+  assert.deepEqual(edgeHandles(a, b), { sourceHandle: 'top', targetHandle: 'bottom' });
+  b.position = { x: -440, y: 40 };
+  assert.deepEqual(edgeHandles(a, b), { sourceHandle: 'left', targetHandle: 'right' });
+});
+
+test('不超过五张的短链保持原有水平坐标', async () => {
+  const { ids, pairs } = chain('a', 5);
+  const points = await arrange(graph(ids, pairs));
+  assert.deepEqual(ids.map(id => points[id]), ids.map((_, i) => ({ x: 12 + i * (WIDTH + 96), y: 0 })));
 });

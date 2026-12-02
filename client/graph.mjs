@@ -1,6 +1,7 @@
 let elkPromise;
 export const WIDTH = 248;
 export const HEIGHT = 128;
+export const SERPENTINE_ROW_MAX = 5;
 
 const numberCollator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
 
@@ -45,8 +46,78 @@ export function lineageFocus(id, edges) {
   return { nodes, links };
 }
 
-/** 对 DAG 按最长来源深度分层；输入节点与边，输出对称布局，循环图退回 ELK。 */
-export async function arrange(graph) {
+/** 收缩无分叉、无合流的长链，保留每个节点在块内的列和行。 */
+function linearBlocks(component, byId, parents, outgoing, maxPerRow) {
+  const linear = id => parents.get(id).length <= 1 && outgoing.get(id).length <= 1;
+  const owners = new Map();
+  const blocks = [];
+  for (const id of component) {
+    const [parent] = parents.get(id);
+    if (!linear(id) || (parent && linear(parent))) continue;
+    const chain = [];
+    for (let next = id; next && linear(next); [next] = outgoing.get(next)) chain.push(next);
+    if (chain.length <= maxPerRow) continue;
+    let rows = Math.ceil(chain.length / maxPerRow);
+    if (outgoing.get(chain.at(-1)).length && rows % 2 === 0) rows++; // 有后续的长链从右侧接出。
+    const cols = Math.ceil(chain.length / rows);
+    const cells = [];
+    for (let row = 0, index = 0; row < rows; row++) {
+      const count = Math.floor(chain.length / rows) + Number(row < chain.length % rows);
+      for (let slot = 0; slot < count; slot++) {
+        // 短行也对齐两侧转弯列；行尾与下一行开头共享同一列。
+        const offset = count === 1 ? cols - 1 : Math.round(slot * (cols - 1) / (count - 1));
+        cells.push({ id: chain[index++], row, col: row % 2 ? cols - 1 - offset : offset });
+      }
+    }
+    const block = { head: byId.get(id), cells, cols, rows };
+    blocks.push(block);
+    for (const cell of cells) owners.set(cell.id, block);
+  }
+  if (!blocks.length) return null;
+  for (const id of component) {
+    if (owners.has(id)) continue;
+    const block = { head: byId.get(id), cells: [{ id, row: 0, col: 0 }], cols: 1, rows: 1 };
+    blocks.push(block);
+    owners.set(id, block);
+  }
+  return { blocks, owners };
+}
+
+/** 按前置块的完整宽度分列，纵向为相交列范围预留整块的高度。 */
+function placeBlocks({ blocks, owners }, queue, parents, rowStep, colStep) {
+  const layers = new Map(), placed = [];
+  for (const id of queue) {
+    const block = owners.get(id);
+    if (block?.head.id !== id) continue;
+    block.parents = parents.get(id).map(parent => owners.get(parent));
+    block.col = Math.max(0, ...block.parents.map(parent => parent.col + parent.cols));
+    if (!layers.has(block.col)) layers.set(block.col, []);
+    layers.get(block.col).push(block);
+  }
+  for (const [, layer] of [...layers].sort(([a], [b]) => a - b)) {
+    layer.sort((a, b) => compareExperiments(a.head, b.head));
+    const exits = layer.flatMap(block => block.parents.map(parent => parent.row + parent.rows - 1));
+    const center = exits.length ? exits.reduce((sum, row) => sum + row, 0) / exits.length : 0;
+    let row = center - (layer.reduce((sum, block) => sum + block.rows, 0) - 1) / 2;
+    for (const block of layer) {
+      const obstacles = placed.filter(other => other.col + other.cols > block.col).sort((a, b) => a.row - b.row);
+      for (const other of obstacles) {
+        if (row < other.row + other.rows && row + block.rows > other.row) row = other.row + other.rows;
+      }
+      block.row = row;
+      row += block.rows;
+      placed.push(block);
+    }
+  }
+  const positions = {};
+  for (const block of blocks) for (const cell of block.cells) {
+    positions[cell.id] = { x: 12 + (block.col + cell.col) * colStep, y: (block.row + cell.row) * rowStep };
+  }
+  return positions;
+}
+
+/** 对 DAG 按最长来源深度分层，长链按矩形块折行，循环图退回 ELK。 */
+export async function arrange(graph, maxPerRow = SERPENTINE_ROW_MAX) {
   const sorted = [...graph.nodes].sort(compareExperiments);
   const ids = new Set(sorted.map(n => n.id));
   const edges = [...graph.edges].filter(e => ids.has(e.source) && ids.has(e.target)).sort((a,b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target));
@@ -61,14 +132,14 @@ export async function arrange(graph) {
   }
   if (queue.length === sorted.length) {
     const byId = new Map(sorted.map(node => [node.id, node]));
+    const parents = new Map(sorted.map(node => [node.id, []]));
     const neighbors = new Map(sorted.map(node => [node.id, []]));
-    const targets = new Set();
     for (const { source, target } of edges) {
       neighbors.get(source).push(target);
       neighbors.get(target).push(source);
-      targets.add(target);
+      parents.get(target).push(source);
     }
-    const roots = sorted.filter(node => !targets.has(node.id)).sort((a, b) =>
+    const roots = sorted.filter(node => !parents.get(node.id).length).sort((a, b) =>
       (a.createdTime || '').localeCompare(b.createdTime || '') || a.id.localeCompare(b.id));
     // 从最早起点遍历无向连接。孤立起点与其它连通分量使用相同的块规则。
     const seen = new Set();
@@ -88,6 +159,15 @@ export async function arrange(graph) {
         for (const next of neighbors.get(id)) {
           if (!seen.has(next)) { seen.add(next); component.push(next); }
         }
+      }
+      const folded = linearBlocks(component, byId, parents, outgoing, maxPerRow);
+      if (folded) {
+        const local = placeBlocks(folded, queue, parents, HEIGHT + rowGap, WIDTH + columnGap);
+        const rows = Object.values(local).map(point => point.y);
+        const shift = bottom === undefined ? 0 : bottom + HEIGHT + 2 * rowGap - Math.min(...rows);
+        for (const [id, point] of Object.entries(local)) positions[id] = { x: point.x, y: point.y + shift };
+        bottom = Math.max(...rows) + shift;
+        continue;
       }
       const radius = (Math.max(...[...layers.values()].map(layer => layer.length)) - 1) * (HEIGHT + rowGap) / 2;
       const center = bottom === undefined ? 0 : bottom + HEIGHT + 2 * rowGap + radius;
@@ -141,39 +221,71 @@ export async function displayPositions(graph, known) {
 }
 
 /** 用水平切线连接途经点；输入通道点，输出平滑三次曲线及真实曲线采样。 */
-function smoothRoute(points) {
-  let path = `M ${points[0].x} ${points[0].y}`; const samples=[];
+function smoothRoute(points, restore = point => point) {
+  const xy = point => { const { x, y } = restore(point); return `${x} ${y}`; };
+  let path = `M ${xy(points[0])}`; const samples=[];
   for(let i=1;i<points.length;i++) {
     const a=points[i-1],b=points[i],c=(b.x-a.x)*.45;
-    path+=` C ${a.x+c} ${a.y}, ${b.x-c} ${b.y}, ${b.x} ${b.y}`;
-    for(let k=0;k<=128;k++){const t=k/128,u=1-t;samples.push({x:u*u*u*a.x+3*u*u*t*(a.x+c)+3*u*t*t*(b.x-c)+t*t*t*b.x,y:u*u*u*a.y+3*u*u*t*a.y+3*u*t*t*b.y+t*t*t*b.y});}
+    path+=` C ${xy({x:a.x+c,y:a.y})}, ${xy({x:b.x-c,y:b.y})}, ${xy(b)}`;
+    for(let k=0;k<=128;k++){const t=k/128,u=1-t;samples.push(restore({x:u*u*u*a.x+3*u*u*t*(a.x+c)+3*u*t*t*(b.x-c)+t*t*t*b.x,y:u*u*u*a.y+3*u*u*t*a.y+3*u*t*t*b.y+t*t*t*b.y}));}
   }
   return {path,samples};
 }
 
 /** 跨层线穿过各列最近的行间通道；输入端点和卡片，输出无直角的平滑路径。 */
-export function edgeRoute({sourceX:sx,sourceY:sy,targetX:tx,targetY:ty,source,target}, nodes, lane=0) {
-  const direct=smoothRoute([{x:sx,y:sy},{x:tx,y:ty}]);
+export function edgeRoute({sourceX:sx,sourceY:sy,targetX:tx,targetY:ty,source,target}, nodes, {width=WIDTH,height=HEIGHT,restore}={}) {
+  const endpoints=[{x:sx,y:sy},{x:tx,y:ty}];
+  const direct=smoothRoute(endpoints);
   const obstacles=nodes.filter(n=>n.id!==source&&n.id!==target);
-  const blocked=direct.samples.some(p=>obstacles.some(n=>p.x>n.position.x-6&&p.x<n.position.x+WIDTH+6&&p.y>n.position.y-6&&p.y<n.position.y+HEIGHT+6));
-  if(!blocked&&tx>sx)return {...direct,detour:false};
+  const blocked=direct.samples.some(p=>obstacles.some(n=>p.x>n.position.x-6&&p.x<n.position.x+width+6&&p.y>n.position.y-6&&p.y<n.position.y+height+6));
+  if(!blocked&&tx>sx)return {...(restore?smoothRoute(endpoints,restore):direct),detour:false};
   const columns=new Map();
-  for(const n of obstacles)if(n.position.x>sx&&n.position.x+WIDTH<tx)columns.set(n.position.x,[...columns.get(n.position.x)||[],n]);
+  for(const n of obstacles)if(n.position.x>sx&&n.position.x+width<tx)columns.set(n.position.x,[...columns.get(n.position.x)||[],n]);
   const points=[{x:sx,y:sy}];
   for(const [x,rows] of [...columns].sort(([a],[b])=>a-b)) {
     rows.sort((a,b)=>a.position.y-b.position.y);
-    const ideal=sy+(ty-sy)*(x+WIDTH/2-sx)/(tx-sx);
-    const slots=[rows[0].position.y-32,rows.at(-1).position.y+HEIGHT+32];
-    for(let i=1;i<rows.length;i++)if(rows[i].position.y-rows[i-1].position.y-HEIGHT>=24)slots.push((rows[i-1].position.y+HEIGHT+rows[i].position.y)/2);
+    const ideal=sy+(ty-sy)*(x+width/2-sx)/(tx-sx);
+    const slots=[rows[0].position.y-32,rows.at(-1).position.y+height+32];
+    for(let i=1;i<rows.length;i++)if(rows[i].position.y-rows[i-1].position.y-height>=24)slots.push((rows[i-1].position.y+height+rows[i].position.y)/2);
     const y=slots.sort((a,b)=>Math.abs(a-ideal)-Math.abs(b-ideal)||a-b)[0];
-    points.push({x:x-16,y},{x:x+WIDTH+16,y}); // 在整列宽度内保持通道高度，转弯只发生在列间。
+    points.push({x:x-16,y},{x:x+width+16,y}); // 在整列宽度内保持通道高度，转弯只发生在列间。
   }
   if(!columns.size&&tx<=sx){
     const top=Math.min(...nodes.map(n=>n.position.y))-64;
     points.push({x:sx+64,y:top},{x:tx-64,y:top}); // 循环图仍保留回边，使用平滑外侧通道。
   }
   points.push({x:tx,y:ty});
-  return {...smoothRoute(points),detour:true};
+  return {...smoothRoute(points,restore),detour:true};
+}
+
+/** 由当前卡片坐标选择相向边；同列优先走垂直边，有横向空隙时从两侧进出。 */
+export function edgeHandles(source, target) {
+  const dx = target.position.x - source.position.x, dy = target.position.y - source.position.y;
+  if (Math.abs(dx) > WIDTH || Math.abs(dy) < HEIGHT && Math.abs(dx) / WIDTH >= Math.abs(dy) / HEIGHT) {
+    return dx >= 0 ? { sourceHandle: 'right', targetHandle: 'left' } : { sourceHandle: 'left', targetHandle: 'right' };
+  }
+  return dy >= 0 ? { sourceHandle: 'bottom', targetHandle: 'top' } : { sourceHandle: 'top', targetHandle: 'bottom' };
+}
+
+/** 把四种方向转为同一种通道路由，再还原路径与采样坐标。 */
+export function routeBetween(source, target, nodes) {
+  const { sourceHandle } = edgeHandles(source, target);
+  const vertical = sourceHandle === 'top' || sourceHandle === 'bottom';
+  const reverse = sourceHandle === 'left' || sourceHandle === 'top';
+  const width = vertical ? HEIGHT : WIDTH, height = vertical ? WIDTH : HEIGHT;
+  const transform = ({ x, y }) => ({ x: (reverse ? -1 : 1) * (vertical ? y : x), y: vertical ? x : y });
+  const normalized = node => {
+    const point = transform(node.position);
+    return { id: node.id, position: { x: point.x - (reverse ? width : 0), y: point.y } };
+  };
+  const a = normalized(source).position, b = normalized(target).position;
+  const restore = ({ x, y }) => {
+    const along = reverse ? -x : x;
+    return vertical ? { x: y, y: along } : { x: along, y };
+  };
+  return edgeRoute({
+    source: source.id, target: target.id, sourceX: a.x + width, sourceY: a.y + height / 2, targetX: b.x, targetY: b.y + height / 2,
+  }, nodes.map(normalized), { width, height, restore: vertical || reverse ? restore : undefined });
 }
 
 /** 将绕行线纳入视口；输入节点和边，输出完整画布包围框。 */
@@ -181,9 +293,9 @@ export function canvasBounds(nodes, edges) {
   if (!nodes.length) return {x:0,y:0,width:1,height:1};
   const points=nodes.flatMap(n=>[n.position,{x:n.position.x+WIDTH,y:n.position.y+HEIGHT}]);
   const byId=new Map(nodes.map(n=>[n.id,n]));
-  edges.forEach((e,lane)=>{
+  edges.forEach(e=>{
     const s=byId.get(e.source),t=byId.get(e.target); if(!s||!t)return;
-    points.push(...edgeRoute({sourceX:s.position.x+WIDTH,sourceY:s.position.y+HEIGHT/2,targetX:t.position.x,targetY:t.position.y+HEIGHT/2,source:e.source,target:e.target},nodes,lane).samples);
+    points.push(...routeBetween(s,t,nodes).samples);
   });
   const x=Math.min(...points.map(p=>p.x)),y=Math.min(...points.map(p=>p.y));
   return {x,y,width:Math.max(...points.map(p=>p.x))-x,height:Math.max(...points.map(p=>p.y))-y};
