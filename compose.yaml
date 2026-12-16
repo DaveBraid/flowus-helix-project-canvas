@@ -3,6 +3,17 @@ services:
     image: flowus-helix:local
     build: .
     restart: unless-stopped
+    init: true # 由 PID 1 回收超时探针等遗留的子进程。
+    healthcheck:
+      # 直接执行探针，避免超时时只终止外层 shell。沿用镜像的检查间隔与重试次数。
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          require('node:http').get('http://127.0.0.1:3000/healthz',
+          r => process.exit(r.statusCode === 200 ? 0 : 1))
+          .on('error', () => process.exit(1)).setTimeout(3500, () => process.exit(1))
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}" # 与秘密文件所有者一致。
     read_only: true
     tmpfs:
