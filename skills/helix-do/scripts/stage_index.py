@@ -100,9 +100,9 @@ def plain_text(parts):
     return ' '.join(text.split())
 
 
-def index_lines(rows, compact=False, keywords=(), description='Description'):
+def index_lines(rows, compact=False, keywords=(), description='节点概览'):
     '''
-    对整表记录解析来源和描述，按关键词并集返回行，保留稳定页面 ID。
+    对整表记录解析来源和节点概览，按关键词并集返回行，保留稳定页面 ID。
     '''
     ids = {row['id'] for row in rows}
     lines = []
@@ -132,8 +132,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('database_id')
     parser.add_argument('--compact', action='store_true', help='仅展示拓扑、状态和标题')
-    parser.add_argument('--find', nargs='+', default=[], help='匹配页面 ID、标题或描述中的任一关键词')
-    parser.add_argument('--description', default='Description', help='项目已有的描述字段名')
+    parser.add_argument('--find', nargs='+', default=[], help='匹配页面 ID、标题或节点概览中的任一关键词')
+    parser.add_argument('--description', default='节点概览', help='节点概览字段名（可指定旧项目的实际列名）')
     args = parser.parse_args()
     try:
         rows = query_stages(args.database_id)
