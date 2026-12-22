@@ -118,6 +118,41 @@ test('原生复制模板并把全部来源引述插入副本标题后，最后�
   assert.equal(save(calls).etag, revision);
   assert.ok(calls.indexOf(save(calls)) > calls.indexOf(append(calls)));
 });
+test('分别清理每个来源的文末空段和软换行，保留中间空段、链接与上游原文', async () => {
+  const f = fixture();
+  const linked = richText('问题一\n问题二\r\n', 'https://example.com');
+  const tail = paragraph('末段');
+  tail.paragraph.rich_text = [linked, richText('\n ')];
+  f.bodies.get(a).splice(4, 0, paragraph(''), tail, paragraph('  '), paragraph(''));
+  f.bodies.get(b).splice(3, 1, { type: 'paragraph', paragraph: { rich_text: [] } });
+  const original = structuredClone(f.bodies.get(a));
+  await f.projects.createExperiment('test', input);
+  const [first, second] = append(f.calls).body.children;
+  assert.equal(first.children.length, 3);
+  assert.equal(first.children[1].paragraph.rich_text[0].plain_text, '');
+  assert.deepEqual(first.children[2].paragraph.rich_text, [richText('问题一\n问题二', 'https://example.com')]);
+  assert.equal(second.type, 'quote');
+  assert.equal(second.children, undefined);
+  assert.deepEqual(f.bodies.get(a), original);
+});
+
+test('单来源没有尾部空行时保留原文和末尾空格', async () => {
+  const f = fixture();
+  f.bodies.get(b).splice(3, 1, paragraph('原文  '));
+  await f.projects.createExperiment('test', { ...input, sourceIds: [b] });
+  assert.deepEqual(append(f.calls).body.children[0].children[0].paragraph.rich_text, [richText('原文  ')]);
+});
+
+test('末尾空段若包含子块，保留整段和子块', async () => {
+  const f = fixture();
+  f.bodies.get(b).splice(4, 0, { ...paragraph(''), id: 'parent', has_children: true }, paragraph(''));
+  f.bodies.set('parent', [paragraph('子块')]);
+  await f.projects.createExperiment('test', { ...input, sourceIds: [b] });
+  const content = append(f.calls).body.children[0].children;
+  assert.equal(content.length, 2);
+  assert.equal(content[1].children[0].paragraph.rich_text[0].plain_text, '子块');
+});
+
 test('新建实验继承来源附件和模板媒体，内部文件仅写入稳定引用', async () => {
   const f = fixture();
   const file = { oss_name: 'oss/test/focus.png', size: 94853 };

@@ -75,6 +75,34 @@ async function copyBlocks(api, blocks, budget = { count: 0 }, depth = 0) {
   }
   return result;
 }
+/** 仅清理引述副本尾部的空段和软换行，保留正文内部排版及嵌套内容。 */
+function trimFocusEnd(blocks) {
+  while (blocks.length) {
+    const last = blocks.at(-1);
+    if (last.type !== 'paragraph' || last.children?.length) return;
+    const runs = last.paragraph.rich_text ?? [];
+    if (runs.every(run => run.type === 'text' && !run.text.content.trim())) {
+      blocks.pop();
+      continue;
+    }
+    // 换行与后面的空白可能分属不同格式的文本片段。
+    for (let i = runs.length - 1; i >= 0 && runs[i].type === 'text'; i--) {
+      const run = runs[i];
+      const text = run.text.content;
+      const newline = text.search(/[\r\n]\s*$/);
+      if (newline >= 0) {
+        runs.length = newline ? i + 1 : i;
+        if (newline) {
+          run.text.content = text.slice(0, newline);
+          run.plain_text = run.text.content;
+        }
+      }
+      if (text.trim()) break;
+    }
+    return;
+  }
+}
+
 function headingLevel(block) { return /^heading_[123]$/.test(block.type) ? Number(block.type.at(-1)) : 0; }
 function section(blocks, names) {
   const matches = blocks.map((block, i) => names.includes(plain(block[block.type]?.rich_text).trim()) && headingLevel(block) ? i : -1).filter(i => i >= 0);
@@ -283,6 +311,7 @@ export class Experiments {
           const blocks = await api.all('GET', `/blocks/${source.id}/children`);
           const focus = section(blocks, ['下一阶段聚焦问题']);
           const content = await copyBlocks(api, focus.blocks, budget);
+          trimFocusEnd(content);
           const url = `https://flowus.cn/${source.id}#${blocks[focus.start].id}`;
           const { data: sourcePage, etag: confirmedSource } = await api.request('GET', `/pages/${source.id}`);
           if (!sourceRevision || confirmedSource !== sourceRevision || !alive(sourcePage) || sourcePage.parent?.database_id !== graph.databaseId) throw new ServiceError(409, '继承期间来源已变化，未创建实验');
