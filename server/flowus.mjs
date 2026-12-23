@@ -162,13 +162,15 @@ export class Projects {
   async load(slug, { relations = true, forCreate = false, machineProjectId } = {}) {
     const match = await this.resolve(slug);
     const machine = machineProjectId !== undefined;
-    if (machine && match.id !== machineProjectId) throw new ServiceError(409, '项目简写已变更', { code: 'PROJECT_CHANGED' });
+    if (machine && (match.id !== machineProjectId || match.parent?.database_id !== this.database
+        || plain(match.properties?.[this.slugField]?.rich_text) !== slug)) throw new ServiceError(409, '项目简写已变更', { code: 'PROJECT_CHANGED' });
     const { data: page, etag } = forCreate ? { data: match } : await this.api.request('GET', `/pages/${match.id}`); // 创建复用刚查询的项目记录。
     if (!alive(page)) throw new ServiceError(404, '项目不存在');
     const blocks = await this.api.all('GET', `/blocks/${page.id}/children`);
     const candidates = [];
     for (const block of blocks.filter(b => b.type === 'child_database' && alive(b))) {
       const { data: db } = await this.api.request('GET', `/databases/${block.id}`);
+      if (machine && (!alive(db) || db.id !== block.id)) continue;
       if (db.parent?.page_id === page.id && db.properties?.['来源实验']?.relation?.database_id === db.id) candidates.push(db);
     }
     if (candidates.length !== 1) throw new ServiceError(409, '请保留一个属于本项目、含来源实验自关联的实验表');
@@ -187,6 +189,7 @@ export class Projects {
     if (records.some(record => typeof record?.id !== 'string' || !record.id) || new Set(records.map(record => record.id)).size !== records.length) {
       throw new ServiceError(409, '实验记录分页不完整，已停止编号及编辑');
     }
+    if (machine && records.some(r => alive(r) && r.parent?.database_id !== db.id)) throw new ServiceError(409, '实验不属于当前表');
     const relationFields = (machine || (syncChildren && !forCreate)) ? ['来源实验', '下级实验'] : ['来源实验'];
     for (const record of relations ? records.filter(record => alive(record) && !pendingExperimentTitle(record)) : []) for (const field of relationFields) {
       const relation = record.properties?.[field];

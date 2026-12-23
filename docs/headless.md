@@ -25,6 +25,24 @@
 - Compose 可将文件放在已有的 `./secrets/machine.json`，为 helix 服务增加环境变量 `HELIX_MACHINE_CONFIG_FILE: /run/secrets/machine.json` 和可写卷 `./machine-state:/state`。直接运行则改用实际绝对路径。替换示例项目 ID 与简写，改简写时同步配置。按项目缩减 actions，`recover` 也能写入。明确允许必要的旧页前缀调整才设 `renumber: true`。同一密钥共享这些授权。配置在启动时加载。不要多实例运行、清空、回滚或重建请求凭据文件。若丢失凭据，停写并人工查账。
 - 跨主机推荐 SSH 隧道 `ssh -N -L 127.0.0.1:13000:127.0.0.1:3000 canvas-host`。也可用受信 HTTPS 基址，代理保留 Authorization、禁记请求头和正文。CLI 向基址下 `/machine/v1/<动作>` POST JSON，不跟随跳转，不带 Cookie。
 
+### 可选的总表动态授权
+
+默认仍用上面的 UUID 白名单。若要覆盖现有和未来所有合法项目，显式设置服务端 `FLOWUS_PROJECTS_DATABASE_ID` 为项目总表 UUID，保留原 tokenHash、receipts、templates，把配置中的 scopes 替换为以下两个字段。
+
+```json
+{
+  "databaseScope": {
+    "actions": ["capabilities","graph","plan","commit","status","recover"],
+    "renumber": true
+  },
+  "scopes": {}
+}
+```
+
+此密钥将有权在总表内各项目创建和确认改号，授权持续到撤销或修改配置。动态模式下 scopes 是**可选例外**，不填 slug。用 `"<项目UUID>":{"actions":[]}` 禁用，或用 `{"actions":["capabilities","graph"]}` 限制为只读。例外和总表权限取交集，例外省略 renumber 时禁止改号。已有 PROJECT_IDS 仍是额外上限，非空时不会自动放行清单以外的项目。浏览器权限不变。
+
+请求仍传 projectId，不传 slug。每次调用实时查询总表并核对唯一简写、直属实验表与关联，新增和改简写无需重启。项目被归档、删除、移出总表或表归属不符时拒绝访问，包括历史 status、recover 与重放。改简写后旧预演可能失效，请重新核对。服务端只使用既有 FlowUs 授权，可见性变化和额外查询会影响可用性及延迟。
+
 ## 工作站调用
 
 以下在仓库根目录运行，样例使用合成 ID。用一个新的稳定 requestId 标识一次业务意图，持久保留原始请求。16–100 位字母、数字、下划线或短横线。title 是单行无编号标题，1–300 字符。sourceIds 为 0–100 个不同的同表页面 ID，顺序无关。空数组新增起点，单来源推进或分叉，多来源合流。

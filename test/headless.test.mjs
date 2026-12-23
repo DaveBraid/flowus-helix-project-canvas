@@ -12,6 +12,7 @@ import { Headless } from '../server/headless.mjs';
 import { initialize, openReceipts } from '../server/receipts.mjs';
 
 const id = n => '00000000-1111-4111-8111-' + String(n).padStart(12, '0');
+const root = id(900);
 const [projectId, db, stage, start, finish, a] = [1,2,3,4,5,6].map(id);
 const keys = { projectId, requestId: 'demo-request-0001' };
 const input = { ...keys, title: '温度验证', template: 'stage', sourceIds: [a] };
@@ -35,6 +36,7 @@ function fixture(t) {
   const config = { tokenHash: createHash('sha256').update(token).digest('hex'), scopes: { [projectId]: scope },
     templates: { try_start: start, try_finish: finish } };
   const pages = new Map([projectId, stage, start, finish].map(id => [id, { id, last_edited_time: '1' }]));
+  Object.assign(pages.get(projectId), { parent:{database_id:root}, properties:{'项目 URL 名':{type:'rich_text',rich_text:[richText('demo')]}} });
   const blocks = new Map([[stage, ordinary()], [start, [heading('Helix Try Start'), para('保密的整页内容')]],
     [finish, [heading('Helix Try Finish')]]]);
   const rows = [];
@@ -52,7 +54,7 @@ function fixture(t) {
   const f = { rows, blocks, pages, schema, config, scope, add, writes: [], token, dir, copies: 0 };
   const api = {
     async all(method, path) {
-      if (path === '/databases/projects/query') return [structuredClone(pages.get(projectId))];
+      if (path === '/databases/' + root + '/query') return [structuredClone(pages.get(projectId))];
       if (path === '/databases/' + db + '/query') {
         if (f.delay && !--f.delay) rows[0].properties.下级实验 = rel('to', [rows[1].id]);
         return structuredClone(rows);
@@ -95,7 +97,7 @@ function fixture(t) {
   f.restart = () => {
     journal?.close();
     journal = openReceipts(path);
-    f.projects = new Projects(api, { database: 'projects', templateId: stage });
+    f.projects = new Projects(api, { database: root, templateId: stage });
     f.machine = new Headless(f.projects, config, journal);
   };
   f.restart();
@@ -343,4 +345,76 @@ test('已有下级不一致先停写，恢复时也不清除外部新增的下�
   const count = f.writes.length;
   assert.equal((await f.call('recover', keys)).code, 'GRAPH_CHANGED');
   assert.equal(f.writes.length, count);
+});
+
+function dynamic(f) {
+  f.config.databaseScope = { actions: f.scope.actions, renumber:true };
+  f.config.scopes = {};
+  f.restart();
+}
+test('总表实时授权、新增、改名、撤销与回执重放', async t => {
+  const f = fixture(t);
+  const old = await f.create(input);
+  dynamic(f);
+  const page = f.pages.get(projectId);
+  const original = f.projects.api.all;
+  let present = false;
+  f.projects.api.all = async (...args) => !present && args[1] === '/databases/' + root + '/query' ? [] : original(...args);
+  await assert.rejects(f.call('capabilities',{projectId}),errorCode('FORBIDDEN'));
+  present = true;
+  assert.equal((await f.call('capabilities',{projectId})).renumber,true);
+  page.properties['项目 URL 名'].rich_text = [richText('renamed')];
+  assert.deepEqual(await f.call('status', keys),old);
+  assert.deepEqual(await f.call('recover', keys),old);
+  assert.equal((await f.call('graph',{projectId})).databaseId,db);
+  await assert.rejects(f.call('graph',{projectId,slug:'demo'}),errorCode('INVALID_INPUT'));
+  for (const field of ['archived','in_trash']) {
+    page[field] = true;
+    await assert.rejects(f.call('status', keys),errorCode('FORBIDDEN'));
+    delete page[field];
+  }
+  page.parent.database_id = id(901);
+  for (const action of f.scope.actions) {
+    const data = ['graph','capabilities'].includes(action) ? {projectId} : ['status','recover'].includes(action) ? keys : input;
+    await assert.rejects(f.call(action,data),errorCode('FORBIDDEN'));
+  }
+  assert.equal(f.copies,1);
+});
+
+test('总表授权不能绕过浏览器限制或例外，拒绝伪造归属', async t => {
+  const f = fixture(t);
+  dynamic(f);
+  f.projects.allowed = [id(123)];
+  await assert.rejects(f.call('graph',{projectId}),{status:404});
+  f.projects.allowed = [];
+  await assert.rejects(f.call('graph',{projectId:db}),errorCode('FORBIDDEN'));
+  await assert.rejects(f.call('plan',{...input,sourceIds:[id(123)]}),{status:400});
+  f.config.scopes[projectId] = {actions:[]};
+  await assert.rejects(f.call('graph',{projectId}),errorCode('FORBIDDEN'));
+  f.config.databaseScope.renumber = false;
+  f.config.scopes[projectId] = {actions:['capabilities','graph'],renumber:true};
+  assert.equal((await f.call('capabilities',{projectId})).renumber,false);
+  f.rows[0].parent.database_id = id(123);
+  await assert.rejects(f.call('graph',{projectId}),{status:409});
+  assert.equal(f.writes.length,0);
+});
+
+test('跨项目或跨表请求回执拒绝，旧版部分成功可恢复',async t=>{
+  const f=fixture(t);
+  f.loss='reverse';
+  const result=await f.create(input);
+  dynamic(f);
+  f.loss=null;
+  const saved=f.machine.receipts.get(keys.requestId);
+  for(const field of ['projectId','databaseId','requestId']){
+    const get=f.machine.receipts.get;
+    f.machine.receipts.get=()=>({...saved,[field]:id(800)});
+    await assert.rejects(f.call('recover',keys),errorCode('REQUEST_MISMATCH'));
+    f.machine.receipts.get=get;
+  }
+  f.machine.receipts.save(saved);
+  const recovered=await f.call('recover',keys);
+  assert.equal(recovered.state,'completed');
+  assert.equal(recovered.nodeId,result.nodeId);
+  assert.equal(f.copies,1);
 });

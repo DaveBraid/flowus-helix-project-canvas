@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
-import { ServiceError, validSlug, alive } from './flowus.mjs';
+import { ServiceError, validSlug, alive, plain } from './flowus.mjs';
 import { Experiments, sourceValues, titleValue, uuid } from './experiments.mjs';
 import { childLinkChanges, numberingChanges, prefix, reconcileNumbers, stageNumbers } from './numbering.mjs';
 
@@ -30,10 +30,14 @@ function topology(graph, entry) {
 
 export class Headless {
   constructor(projects, config, receipts) {
-    const { tokenHash, scopes, templates = {} } = config;
-    if (!/^[a-f0-9]{64}$/.test(tokenHash) || !scopes || !Object.keys(scopes).length ||
-        Object.entries(scopes).some(([id, scope]) => !uuid(id) || !validSlug(scope.slug)
-          || !Array.isArray(scope.actions) || scope.actions.some(a => !actions.includes(a)))) throw new Error('Invalid machine configuration');
+    const { tokenHash, scopes = {}, databaseScope, templates = {} } = config;
+    const valid = rule => Array.isArray(rule?.actions) && rule.actions.every(a => actions.includes(a))
+      && (rule.renumber === undefined || typeof rule.renumber === 'boolean');
+    if (!/^[a-f0-9]{64}$/.test(tokenHash) ||
+        (databaseScope ? !uuid(projects.database) || !valid(databaseScope) : !Object.keys(scopes).length) ||
+        Object.entries(scopes).some(([id, rule]) => !uuid(id) || !valid(rule) ||
+          (databaseScope ? rule.slug !== undefined : !validSlug(rule.slug)))) throw new Error('Invalid machine configuration');
+    this.databaseScope = databaseScope;
     this.projects = projects;
     this.scopes = scopes;
     this.tokenHash = Buffer.from(tokenHash, 'hex');
@@ -49,7 +53,12 @@ export class Headless {
 
   async handle(action, body) {
     const { projectId, requestId } = body ?? {};
-    const scope = uuid(projectId) && this.scopes[projectId];
+    if (!uuid(projectId)) fail('FORBIDDEN', 403);
+    const rule = this.scopes[projectId];
+    const base = this.databaseScope;
+    // 总表模式下例外只能收窄权限，空动作列表表示禁用。
+    const scope = base && rule ? { actions: base.actions.filter(a => rule.actions.includes(a)),
+      renumber: base.renumber && rule.renumber } : base || rule;
     if (!scope || !actions.includes(action) || !scope.actions.includes(action)) fail('FORBIDDEN', 403);
     const create = action === 'plan' || action === 'commit';
     const keys = ['projectId'];
@@ -60,13 +69,15 @@ export class Headless {
     if (create) keys.push('sourceIds', 'title', 'template');
     if (action === 'commit') keys.push('approval');
     if (Object.keys(body).some(key => !keys.includes(key))) fail('INVALID_INPUT', 400);
-    if (action === 'capabilities') return { version: 1, projectId, actions: scope.actions,
-      renumber: scope.renumber === true, templates: Object.keys(this.templates).filter(k => uuid(this.templates[k])) };
-
-    const { slug } = scope;
+    const slug = base ? await this.currentSlug(projectId) : scope.slug;
     return this.projects.withMutation(slug, async () => {
+      // 排队后重新核实简写、项目和直属实验表，已完成的回执也不能绕过授权。
+      const graph = await this.load(slug, projectId);
+      if (action === 'capabilities') return { version: 1, projectId, actions: scope.actions,
+        renumber: scope.renumber === true, templates: Object.keys(this.templates).filter(k => uuid(this.templates[k])) };
       const previous = requestId && this.receipts.get(requestId);
-      if (previous && previous.projectId !== projectId) fail('REQUEST_MISMATCH');
+      if (previous && (previous.projectId !== projectId || previous.databaseId !== graph.databaseId ||
+          previous.requestId !== requestId)) fail('REQUEST_MISMATCH');
       if (action === 'status' || action === 'recover') {
         if (!previous) return { projectId, requestId, state: 'not_submitted' };
         if (action === 'status' || previous.state === 'completed') return receiptView(previous);
@@ -74,7 +85,6 @@ export class Headless {
         return this.resume(slug, previous);
       }
       if (action === 'graph') {
-        const graph = await this.load(slug, projectId);
         return { projectId, databaseId: graph.databaseId, nodes: graph.nodes, changes: numberingChanges(graph, stageNumbers(graph)),
           pendingCopies: graph.pendingCopies.length, paired: graph.childLinks.paired };
       }
@@ -87,7 +97,6 @@ export class Headless {
         if (previous.fingerprint !== digest(input)) fail('REQUEST_MISMATCH');
         return receiptView(previous);
       }
-      const graph = await this.load(slug, projectId);
       if (graph.pendingCopies.length) fail('PENDING_COPY');
       // 机器只增加本次边，不借创建请求修复其他历史链接。
       if (childLinkChanges(graph, new Set(sourceIds)).size) fail(action === 'plan' ? 'EXISTING_LINK_DRIFT' : 'STALE_PLAN');
@@ -109,6 +118,18 @@ export class Headless {
       this.receipts.reserve(entry); // 在唯一一次 duplicate 前落盘，崩溃也不自动重发。
       return this.resume(slug, entry, { plan, worker });
     });
+  }
+
+  /** 仅在指定总表内查找，不用调用者给出的 UUID 探测任意页面。 */
+  async currentSlug(projectId) {
+    const { api, database, slugField } = this.projects;
+    const rows = await api.all('POST', '/databases/' + database + '/query');
+    const matches = rows.filter(row => row.id === projectId && alive(row) && row.parent?.database_id === database);
+    if (matches.length !== 1) fail('FORBIDDEN', 403);
+    const field = matches[0].properties?.[slugField];
+    const slug = plain(field?.rich_text);
+    if (field?.type !== 'rich_text' || field.has_more || field.next_cursor || !validSlug(slug)) fail('PROJECT_CHANGED');
+    return slug;
   }
 
   async load(slug, projectId) {
