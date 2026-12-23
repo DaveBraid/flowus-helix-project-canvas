@@ -6,6 +6,7 @@ import { Auth, verifyPassword } from './auth.mjs';
 import { FlowUs, Projects, ServiceError, secret, validSlug } from './flowus.mjs';
 import { startUrlSync } from './sync.mjs';
 import { CliOAuth } from './oauth.mjs';
+import { Headless } from './headless.mjs';
 import { reconcileNumbers } from './numbering.mjs';
 
 /** 读取有大小限制的 JSON 请求，避免无界内存分配。 */
@@ -17,7 +18,7 @@ async function jsonBody(req) {
 }
 
 /** 创建 HTTP 服务；依赖可注入以验证鉴权、项目边界及失败行为。 */
-export function createApp({ auth, projects, origin, dist = resolve(dirname(fileURLToPath(import.meta.url)), '../dist') }) {
+export function createApp({ auth, projects, origin, machine, dist = resolve(dirname(fileURLToPath(import.meta.url)), '../dist') }) {
   const attempts = new Map(); let activeLogin = false;
   const send = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(value)); };
   return createServer(async (req, res) => {
@@ -27,6 +28,20 @@ export function createApp({ auth, projects, origin, dist = resolve(dirname(fileU
     try {
       const url = new URL(req.url, origin); const path = url.pathname;
       if (path === '/healthz' && req.method === 'GET') return send(res, 200, { ok: true });
+      // 独立机器协议不读取浏览器会话，也不向机器返回底层异常。
+      if (machine && path.startsWith('/machine/v1/')) {
+        try {
+          machine.authorize(req.headers);
+          if (req.method !== 'POST' || url.search) return send(res, 400, { code: 'INVALID_INPUT' });
+          const result = await machine.handle(path.slice('/machine/v1/'.length), await jsonBody(req));
+          return send(res, 200, result);
+        } catch (error) {
+          const status = error instanceof ServiceError ? error.status : 500;
+          const code = error.details?.code ?? (status >= 500 ? 'UNAVAILABLE' : status === 409 ? 'GRAPH_CONFLICT' :
+            [403, 404].includes(status) ? 'PROJECT_UNAVAILABLE' : 'INVALID_INPUT');
+          return send(res, status, { code });
+        }
+      }
       const session = auth.fromRequest(req);
       if (path === '/api/session' && req.method === 'GET') return send(res, 200, session ? { authenticated: true, csrfToken: session.csrfToken, expiresAt: session.expiresAt } : { authenticated: false });
       if (path.startsWith('/api/') && !['GET', 'HEAD'].includes(req.method)) {
@@ -123,7 +138,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!tokenProvider && !token) throw new Error('Independent FlowUs authorization is required');
   const auth = new Auth(secret('SESSION_SECRET'), secret('PASSWORD_HASH'), { secure: !origin.startsWith('http://localhost') });
   const projects = new Projects(new FlowUs({ token, tokenProvider }), { database: process.env.FLOWUS_PROJECTS_DATABASE_ID, publicOrigin: origin, allowed: (process.env.PROJECT_IDS || '').split(',').filter(Boolean) });
-  const server = createApp({ auth, projects, origin });
+  let machine;
+  if (process.env.HELIX_MACHINE_CONFIG_FILE) {
+    const config = JSON.parse(await readFile(process.env.HELIX_MACHINE_CONFIG_FILE, 'utf8'));
+    const { openReceipts } = await import('./receipts.mjs');
+    machine = new Headless(projects, config, openReceipts(config.receipts));
+  }
+  const server = createApp({ auth, projects, origin, machine });
   server.requestTimeout = 15000;
   server.headersTimeout = 10000;
   const stopSync = startUrlSync(projects);

@@ -18,3 +18,4 @@ mcp/settings.env
 .venv/
 __pycache__/
 *.pyc
+machine-state/

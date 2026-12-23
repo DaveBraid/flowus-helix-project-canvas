@@ -12,3 +12,4 @@ mcp/state
 mcp/settings.env
 .venv
 __pycache__
+machine-state

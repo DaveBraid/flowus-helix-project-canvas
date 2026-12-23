@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { ServiceError, plain, alive } from './flowus.mjs';
 
 // 只识别标题首部完整编号，兼容旧字母前缀和省略终止点的标题。
-const prefix = /^(?:[A-Z]+-?\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+)?\.?\s+|\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+|[a-zA-Z])?\.?\s+)/;
+export const prefix = /^(?:[A-Z]+-?\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+)?\.?\s+|\d+(?:\.\d+)*(?:[ \t]*·[ \t]*\d+|[a-zA-Z])?\.?\s+)/;
 
 /** 合流回到各来源共有的最深分支，按路径段比较，避免把 2.1 和 2.10 当成同一分支。 */
 function commonBranch(branches) {
@@ -113,12 +113,13 @@ export function numberedTitle(title, number) {
 }
 
 /** 由来源边反查每条实验的直接下级，只列出需要写回的记录。 */
-function childLinkChanges(graph) {
+export function childLinkChanges(graph, scope) {
   const changes = new Map();
   if (!graph.childLinks) return changes;
   const desired = new Map(graph.nodes.map(node => [node.id, []]));
   for (const { source, target } of graph.edges) desired.get(source).push(target);
   for (const [id, children] of desired) {
+    if (scope && !scope.has(id)) continue;
     const actual = new Set(graph.childLinks.records[id]);
     if (actual.size !== children.length || children.some(id => !actual.has(id))) changes.set(id, children);
   }
@@ -145,8 +146,9 @@ export function confirmNumbering(graph, changes, operation, approval) {
 }
 
 /** 刷新时复核编号与下级导航；操作写入后的协调只接受已预览的同一批改号。 */
-export async function reconcileNumbers(projects, slug, { approval, allowedChanges } = {}) {
-  const graph = await projects.load(slug);
+export async function reconcileNumbers(projects, slug, { approval, allowedChanges, load, childScope } = {}) {
+  const read = load ?? (() => projects.load(slug));
+  const graph = await read();
   const numbers = stageNumbers(graph);
   const changes = numberingChanges(graph, numbers);
   if (allowedChanges) {
@@ -157,7 +159,9 @@ export async function reconcileNumbers(projects, slug, { approval, allowedChange
     })) throw new ServiceError(409, '写入后出现新的改号，请刷新并确认');
   } else confirmNumbering(graph, changes, 'reconcile', approval);
   const changedIds = new Set(changes.map(change => change.id));
-  const childChanges = childLinkChanges(graph);
+  const childChanges = childLinkChanges(graph, childScope);
+  // 原生配对只核验，不写反向字段。
+  if (graph.childLinks?.paired && childChanges.size) throw new ServiceError(409, '等待原生关联同步');
   let changed = 0, changedChildren = 0, confirmed;
   try {
     for (const node of graph.nodes) {
@@ -183,14 +187,14 @@ export async function reconcileNumbers(projects, slug, { approval, allowedChange
       if (changeTitle) changed++;
       if (changeChildren) changedChildren++;
     }
-    confirmed = changed || changedChildren ? await projects.load(slug) : graph;
+    confirmed = changed || changedChildren ? await read() : graph;
     // 多页更新无事务：若期间关系变化，报告需重试，不误报整图已完成。
     const finalNumbers = stageNumbers(confirmed);
     if (graph.childLinks && confirmed.childLinks?.propertyId !== graph.childLinks.propertyId) {
       confirmed = undefined;
       throw new ServiceError(409, '下级实验属性已变化，请刷新后重试');
     }
-    if (childLinkChanges(confirmed).size || confirmed.nodes.some(n => n.title !== `${finalNumbers.get(n.id)}. ${n.title.replace(prefix, '')}`)) {
+    if (childLinkChanges(confirmed, childScope).size || confirmed.nodes.some(n => n.title !== `${finalNumbers.get(n.id)}. ${n.title.replace(prefix, '')}`)) {
       confirmed = undefined;
       throw new ServiceError(409, '关系在重编期间变化，请刷新后继续');
     }
@@ -200,7 +204,7 @@ export async function reconcileNumbers(projects, slug, { approval, allowedChange
     throw error;
   } finally {
     projects.invalidate(slug);
-    if (confirmed) {
+    if (confirmed && !load) {
       projects.cache.set(slug, { value: confirmed, until: Date.now() + projects.ttl });
       if (projects.cache.size > 100) projects.cache.delete(projects.cache.keys().next().value);
     }

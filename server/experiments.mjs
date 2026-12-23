@@ -2,7 +2,7 @@ import { confirmNumbering, numberingChanges, reconcileNumbers, stageNumbers } fr
 import { createHash } from 'node:crypto';
 import { ServiceError, plain, alive, graphRecords } from './flowus.mjs';
 
-const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+export const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 const textFields = ['rich_text', 'text_color', 'background_color', 'text_align'];
 const blockFields = Object.fromEntries(['paragraph', 'quote', 'toggle', 'bulleted_list_item', 'numbered_list_item'].map(type => [type, textFields]));
 for (const type of ['heading_1', 'heading_2', 'heading_3']) blockFields[type] = [...textFields, 'is_toggleable'];
@@ -111,11 +111,28 @@ function section(blocks, names) {
   while (end < blocks.length && !(headingLevel(blocks[end]) && headingLevel(blocks[end]) <= level)) end++;
   return { start, end, blocks: blocks.slice(start + 1, end) };
 }
-function titleValue(value) {
+// 特殊页用唯一的原生标题声明类型，普通页缺栏仍报错。
+const special = { try_start: 'Helix Try Start', try_finish: 'Helix Try Finish' };
+const focusNames = ['本阶段问题聚焦', '本轮聚焦问题'];
+function hasHeading(blocks, names) {
+  return blocks.some(b => headingLevel(b) && names.includes(plain(b[b.type]?.rich_text).trim()));
+}
+function quoteAnchor(blocks, kind) {
+  if (!Object.hasOwn(special, kind)) return section(blocks, focusNames);
+  const marker = section(blocks, [special[kind]]);
+  return hasHeading(blocks, focusNames) ? section(blocks, focusNames) : marker;
+}
+function sourceFocus(blocks) {
+  const names = ['下一阶段聚焦问题'];
+  if (hasHeading(blocks, names) || !hasHeading(blocks, Object.values(special))) return section(blocks, names);
+  // 没有下一阶段栏的特殊页只引用标记，绝不复制整页。
+  return { start: section(blocks, Object.values(special)).start, blocks: [] };
+}
+export function titleValue(value) {
   if (typeof value !== 'string' || !value.trim() || value.length > 300 || /[\r\n\u0000-\u001f]/.test(value)) throw new ServiceError(400, '实验名称须为 1–300 字符的单行文本');
   return value.trim();
 }
-function sourceValues(values) {
+export function sourceValues(values) {
   if (!Array.isArray(values) || values.length > 100 || values.some(id => !uuid(id)) || new Set(values.map(id => id.toLowerCase())).size !== values.length) throw new ServiceError(400, '来源须为最多 100 个不同的实验页面 ID');
   return values.map(id => id.toLowerCase()).sort();
 }
@@ -172,7 +189,10 @@ function matchesQuotes(blocks, quotes) {
 
 /** 实验写入只操作当前项目实验表；原生复制保留 FlowUs 页面显示设置。 */
 export class Experiments {
-  constructor(projects, templateId) { this.projects = projects; this.templateId = templateId; this.creates = new Map(); }
+  constructor(projects, templateId, kind) {
+    this.requireNext = kind === 'stage'; // 机器创建前验证普通模板可继续用作上游。
+    this.kind = kind ?? 'stage'; this.projects = projects; this.templateId = templateId; this.creates = new Map();
+  }
   /** 按模板版本复用原生正文；输入无，输出独立副本，修改模板后自动重读。 */
   async template() {
     if (this.templatePending) return structuredClone(await this.templatePending);
@@ -184,7 +204,8 @@ export class Experiments {
       if (this.templateCache?.revision === etag) return this.templateCache;
       this.templateCache = null;
       const blocks = await api.all('GET', `/blocks/${this.templateId}/children`);
-      const target = section(blocks, ['本阶段问题聚焦', '本轮聚焦问题']);
+      const target = quoteAnchor(blocks, this.kind);
+      if (this.requireNext) section(blocks, ['下一阶段聚焦问题']);
       const budget = { count: 0 }; const children = await copyBlocks(api, blocks, budget);
       const { data: confirmed, etag: revision } = await api.request('GET', `/pages/${this.templateId}`);
       if (!alive(confirmed) || revision !== etag) throw new ServiceError(409, '准备期间模板已变化，未创建实验');
@@ -209,7 +230,7 @@ export class Experiments {
     const api = this.projects.api;
     const path = '/blocks/' + entry.copyId + '/children';
     const blocks = (await api.all('GET', path)).filter(alive);
-    const { start } = section(blocks, ['本阶段问题聚焦', '本轮聚焦问题']);
+    const { start } = quoteAnchor(blocks, this.kind);
     const after = blocks[start].id;
     const until = start + 1 + quotes.length;
     const visible = blocks.slice(start + 1, until);
@@ -220,6 +241,7 @@ export class Experiments {
       }
     } else if (!entry.recoveredCopy || !matchesQuotes(visible, quotes)) {
       entry.quoteAttempt = { after, next: blocks[start + 1]?.id ?? null };
+      entry.checkpoint?.(); // 追加引述无幂等键，先记录插入位置。
       const { data } = await api.request('PATCH', path, { after, children: quotes });
       if (!matchesQuotes(data?.results, quotes)) {
         throw new ServiceError(503, '来源引述尚未确认。请在本窗口重试核对。');
@@ -251,6 +273,7 @@ export class Experiments {
       }
     }
 
+    entry.checkpoint?.();
     let current = await this.readCopy(entry);
     if (pageTitle(current.data) !== entry.marker) {
       if ((entry.quotesApplied || !quotes.length) && matchesProperties(current.data, properties)) return current;
@@ -258,6 +281,7 @@ export class Experiments {
     }
     if (quotes.length && !entry.quotesApplied) {
       await this.appendQuotes(entry);
+      entry.checkpoint?.();
       current = await this.readCopy(entry); // 追加正文后重新取得页面版本，避免覆盖外部修改。
       if (pageTitle(current.data) !== entry.marker) throw new ServiceError(503, '副本在写入引述期间已改名，请在 FlowUs 检查。');
     }
@@ -266,6 +290,45 @@ export class Experiments {
       throw new ServiceError(503, '实验属性的保存结果尚未确认。请在本窗口重试核对。');
     }
     return result;
+  }
+
+  /** 预演与画布共用待建节点和编号计划，不执行写入。 */
+  planNumbers(graph, ids, requestId) {
+    const pendingId = 'pending:' + requestId;
+    const edges = validateSources(graph, ids, pendingId);
+    // 预览早于模板复制；待建页面按最新创建排在已有记录之后。
+    const numbers = stageNumbers({ ...graph, nodes: [...graph.nodes, { id: pendingId, createdTime: '\uffff' }], edges });
+    const renames = numberingChanges(graph, numbers);
+    return { number: numbers.get(pendingId), renames };
+  }
+
+  /** 按来源快照生成原生引述并校验模板，写入留给 finishCopy。 */
+  async prepareCopy(graph, ids, title, number) {
+    const api = this.projects.api;
+    const db = graph.databaseSchema;
+    const budget = { count: 0 };
+    const quotes = [];
+    const sources = graph.nodes.filter(node => ids.includes(node.id)).sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', { numeric: true }) || a.id.localeCompare(b.id));
+    for (const source of sources) {
+      const sourceRevision = source.revision || (await api.request('GET', `/pages/${source.id}`)).etag; // 刚查询的记录版本充当读取前快照。
+      const blocks = await api.all('GET', `/blocks/${source.id}/children`);
+      const focus = sourceFocus(blocks);
+      const content = await copyBlocks(api, focus.blocks, budget);
+      trimFocusEnd(content);
+      const url = `https://flowus.cn/${source.id}#${blocks[focus.start].id}`;
+      const { data: sourcePage, etag: confirmedSource } = await api.request('GET', `/pages/${source.id}`);
+      if (!sourceRevision || confirmedSource !== sourceRevision || !alive(sourcePage) || sourcePage.parent?.database_id !== graph.databaseId) throw new ServiceError(409, '继承期间来源已变化，未创建实验');
+      quotes.push({ object: 'block', type: 'quote', quote: { rich_text: [richText(`来源：${source.title}`, url)] }, ...(content.length ? { children: content } : {}) });
+    }
+    const template = await this.template(); // 提交时仍向 FlowUs 核对版本；命中缓存只需一次请求。
+    if (budget.count + template.count > 2000) throw new ServiceError(413, '模板及引用正文超过 2000 块，未创建实验');
+    if (template.children.length + quotes.length > 100) throw new ServiceError(413, '模板与来源引用合计超过 100 个顶层块，未创建实验');
+    const properties = { [titleField(db)]: { type: 'title', title: [richText(`${number}. ${title}`)] }, 来源实验: { type: 'relation', relation: ids.map(id => ({ id })) } };
+    if (db.properties?.状态?.select?.options?.some(option => option.name === '计划中')) properties.状态 = { type: 'select', select: { name: '计划中' } };
+    if (Buffer.byteLength(JSON.stringify({ properties, children: [...template.children, ...quotes] })) > 1024 * 1024) {
+      throw new ServiceError(413, '新实验正文超过 1 MB，未创建实验');
+    }
+    return { properties, quotes, templateRevision: template.revision };
   }
 
   async create(slug, input) {
@@ -291,45 +354,17 @@ export class Experiments {
         if (project.id !== entry.projectId) throw new ServiceError(409, '项目简写已指向其他项目，禁止重放原创建请求');
       }
       if (entry.result) { const { graphPatch, ...result } = entry.result; return result; } // 重放不能返回旧图快照。
-      const api = this.projects.api;
       if (!entry.plan) {
         const graph = await this.projects.load(slug, { forCreate: true });
-        const pendingId = 'pending:' + input.requestId;
-        const edges = validateSources(graph, ids, pendingId);
-        // 预览早于模板复制；待建页面按最新创建排在已有记录之后。
-        const numbers = stageNumbers({ ...graph, nodes: [...graph.nodes, { id: pendingId, createdTime: '\uffff' }], edges });
-        const renames = numberingChanges(graph, numbers);
+        const { number, renames } = this.planNumbers(graph, ids, input.requestId);
         const operation = ['create', input.requestId, title, ids];
         confirmNumbering(graph, renames, operation, input.approval);
-        const number = numbers.get(pendingId);
-        const db = graph.databaseSchema;
-        const budget = { count: 0 };
-        const quotes = [];
-        const sources = graph.nodes.filter(node => ids.includes(node.id)).sort((a, b) => a.number.localeCompare(b.number, 'zh-CN', { numeric: true }) || a.id.localeCompare(b.id));
-        for (const source of sources) {
-          const sourceRevision = source.revision || (await api.request('GET', `/pages/${source.id}`)).etag; // 刚查询的记录版本充当读取前快照。
-          const blocks = await api.all('GET', `/blocks/${source.id}/children`);
-          const focus = section(blocks, ['下一阶段聚焦问题']);
-          const content = await copyBlocks(api, focus.blocks, budget);
-          trimFocusEnd(content);
-          const url = `https://flowus.cn/${source.id}#${blocks[focus.start].id}`;
-          const { data: sourcePage, etag: confirmedSource } = await api.request('GET', `/pages/${source.id}`);
-          if (!sourceRevision || confirmedSource !== sourceRevision || !alive(sourcePage) || sourcePage.parent?.database_id !== graph.databaseId) throw new ServiceError(409, '继承期间来源已变化，未创建实验');
-          quotes.push({ object: 'block', type: 'quote', quote: { rich_text: [richText(`来源：${source.title}`, url)] }, ...(content.length ? { children: content } : {}) });
-        }
-        const template = await this.template(); // 提交时仍向 FlowUs 核对版本；命中缓存只需一次请求。
-        if (budget.count + template.count > 2000) throw new ServiceError(413, '模板及引用正文超过 2000 块，未创建实验');
-        if (template.children.length + quotes.length > 100) throw new ServiceError(413, '模板与来源引用合计超过 100 个顶层块，未创建实验');
-        const properties = { [titleField(db)]: { type: 'title', title: [richText(`${number}. ${title}`)] }, 来源实验: { type: 'relation', relation: ids.map(id => ({ id })) } };
-        if (db.properties?.状态?.select?.options?.some(option => option.name === '计划中')) properties.状态 = { type: 'select', select: { name: '计划中' } };
+        const plan = await this.prepareCopy(graph, ids, title, number);
         if (renames.length) confirmNumbering(await this.projects.load(slug, { forCreate: true }), renames, operation, input.approval);
         entry.renames = renames;
         entry.graph = graph;
         entry.projectId = graph.project.id; entry.databaseId = graph.databaseId;
-        if (Buffer.byteLength(JSON.stringify({ properties, children: [...template.children, ...quotes] })) > 1024 * 1024) {
-          throw new ServiceError(413, '新实验正文超过 1 MB，未创建实验');
-        }
-        entry.plan = { properties, quotes };
+        entry.plan = plan;
         entry.marker = 'Helix 新建中 ' + createHash('sha256')
           .update(['helix-create', graph.project.id, input.requestId].join(':')).digest('hex');
       }

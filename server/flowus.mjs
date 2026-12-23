@@ -159,8 +159,10 @@ export class Projects {
     this.pending.set(slug, pending);
     try { return await pending; } finally { if (this.pending.get(slug) === pending) this.pending.delete(slug); }
   }
-  async load(slug, { relations = true, forCreate = false } = {}) {
+  async load(slug, { relations = true, forCreate = false, machineProjectId } = {}) {
     const match = await this.resolve(slug);
+    const machine = machineProjectId !== undefined;
+    if (machine && match.id !== machineProjectId) throw new ServiceError(409, '项目简写已变更', { code: 'PROJECT_CHANGED' });
     const { data: page, etag } = forCreate ? { data: match } : await this.api.request('GET', `/pages/${match.id}`); // 创建复用刚查询的项目记录。
     if (!alive(page)) throw new ServiceError(404, '项目不存在');
     const blocks = await this.api.all('GET', `/blocks/${page.id}/children`);
@@ -176,11 +178,16 @@ export class Projects {
     // 原生已配对的字段由 FlowUs 维护。独立的同表字段才由 Helix 反向填充。
     const syncChildren = children?.type === 'relation' && children.relation?.database_id === db.id
       && children.id && sources.relation.synced_property_id !== children.id && !children.relation.synced_property_id;
+    const sourcePeer = sources.relation.synced_property_id;
+    const childPeer = children?.relation?.synced_property_id;
+    const paired = children?.type === 'relation' && children.relation?.database_id === db.id && children.id
+      && (sourcePeer || childPeer) && (!sourcePeer || sourcePeer === children.id) && (!childPeer || childPeer === sources.id);
+    if (machine && !paired && (!syncChildren || sourcePeer)) throw new ServiceError(409, '无法核验下级实验关联');
     const records = await this.api.all('POST', `/databases/${db.id}/query`);
     if (records.some(record => typeof record?.id !== 'string' || !record.id) || new Set(records.map(record => record.id)).size !== records.length) {
       throw new ServiceError(409, '实验记录分页不完整，已停止编号及编辑');
     }
-    const relationFields = syncChildren && !forCreate ? ['来源实验', '下级实验'] : ['来源实验'];
+    const relationFields = (machine || (syncChildren && !forCreate)) ? ['来源实验', '下级实验'] : ['来源实验'];
     for (const record of relations ? records.filter(record => alive(record) && !pendingExperimentTitle(record)) : []) for (const field of relationFields) {
       const relation = record.properties?.[field];
       const raw = relation?.relation;
@@ -200,7 +207,13 @@ export class Projects {
     // 创建只需真实归属、关系和表结构，不读取无关的画布布局属性。
     if (forCreate) {
       const pendingCopies = records.filter(alive).map(record => ({ id: record.id, title: pendingExperimentTitle(record) })).filter(record => record.title);
-      return { project: { id: page.id }, databaseId: db.id, databaseSchema: db, nodes, edges, missingRelations, pendingCopies, syncChildren };
+      const verification = machine ? {
+        projectRevision: pageRevision(page),
+        childLinks: { paired: Boolean(paired), propertyId: children.id,
+          records: Object.fromEntries(records.filter(r => alive(r) && !pendingExperimentTitle(r))
+            .map(r => [r.id, r.properties.下级实验.relation.map(item => item.id).sort()])) },
+      } : {};
+      return { ...verification, project: { id: page.id }, databaseId: db.id, databaseSchema: db, nodes, edges, missingRelations, pendingCopies, syncChildren };
     }
     const childLinks = relations && syncChildren ? {
       propertyId: children.id,
